@@ -18,10 +18,12 @@ module.exports = {
       .addChoices(...['class', 'method', 'property', 'event', 'typedef', 'route'].map(k => ({ name: k, value: k })))),
 
   async execute(interaction) {
+    // Defer first: on a fresh checkout the index is built lazily (> 3 s deadline).
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const d = docsLib();
     const hits = d.search(interaction.options.getString('query'), { limit: 4, kind: interaction.options.getString('kind') || undefined });
     const text = hits.map(h => d.render(h, { examples: hits.length === 1 })).join('\n\n') || '(no matches)';
-    await interaction.reply({ content: '```\n' + text.slice(0, 1900) + '\n```', flags: MessageFlags.Ephemeral });
+    await interaction.editReply('```\n' + text.slice(0, 1900) + '\n```');
   },
 
   ops: {

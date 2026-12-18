@@ -283,7 +283,9 @@ class Bot {
     let channelId;
     if (target) channelId = (await this.resolveTarget(target)).id;
     const filter = {
-      after: after || this.lastSentId || undefined,
+      // Default: after our last sent message; if nothing was sent since start,
+      // only messages from now on (never an old backlog entry).
+      after: sinceToSnowflake(after) || this.lastSentId || sinceToSnowflake(new Date().toISOString()),
       channelId,
       authorIds: all ? this.config.allowedUsers : [this.policy.ownerId],
       kinds: ['dm', 'guild', 'reaction', 'command'],
