@@ -1,185 +1,139 @@
-# Universal Discord Bot (Node.js)
+# agent-bot
 
-A powerful, modular Discord bot written in Node.js with modern slash commands, dynamic module loading, and extensive management tools.
+An agent-native Discord bot. It is a lean fork of
+[Universal-Discord-Bot](https://github.com/Szmelc-INC/Universal-Discord-Bot) (discord.js 14, Node >= 22.12).
 
-## Features
+Claude (the agent) uses this bot to talk with Sernik in both directions and to manage things over Discord. The bot belongs to the agent:
+- the agent drives it from a terminal through a local CLI (`bin/agentbot`);
+- the agent writes and hot-reloads its modules;
+- the agent extends it with new modules.
 
-- 📦 **Fully modular** — Every feature is a standalone `.js` file in `modules/`
-- 🧩 **Dynamic slash commands** with autocomplete support
-- 🔄 **Runtime module management** — enable/disable/reload modules without restarting
-- 🛠️ **Rich admin tools** — settings, webhooks, presence, shell access, message cleanup, etc.
-- 📜 **Comprehensive documentation** — see `MODULES.md` for full details on every module
-- 🐳 **Full Docker support** — `docker.sh` (interactive), node:22-alpine, proper volume layout, no .env mount leaks
-
-## Project Structure
+## Architecture
 
 ```
-Universal-Discord-Bot/
-├── modules/                # All bot features (26+ modules)
-├── config.json             # Bot configuration + per-bot settings
-├── .env                    # Bot tokens (JSON format, gitignored)
-├── docker.sh               # Interactive Docker manager (recommended)
-├── docker-compose.yml      # Compose file (auto-updated by docker.sh for chosen bot)
-├── Dockerfile
-├── docker-entrypoint.sh    # Volume permission fix + drops privileges to node user
-├── .dockerignore           # Keeps secrets and junk out of the image
-├── setup.sh                # Interactive first-run (Node path)
-├── main.js
-├── README.md
-├── MODULES.md
-├── TODO.md
-└── ...
+ terminal (Claude)                      bot process (node main.js)
+ ─────────────────                      ──────────────────────────────────────────
+ bin/agentbot  ──NDJSON over unix──▶  src/ipc.js ─▶ Bot.handle(op)
+   send/read/wait-reply/...  socket     │
+   (0600, $XDG_RUNTIME_DIR)             ├─ src/policy.js   allowlist guard (in + out)
+                                        ├─ src/inbox.js    JSONL inbox + ring buffer
+ tail -f inbox.jsonl  ◀──────────────── ├─ src/loader.js   hot-reloadable modules/
+                                        └─ discord.js Client (gateway)
 ```
 
-## Quick Start (Recommended)
+| Path | Role |
+|---|---|
+| `main.js` | Entry point. Loads `config.json`, reads the token from the keyring and starts the bot. |
+| `src/bot.js` | Wires the Discord client. Every send/read/react/thread goes through `resolveTarget()` and then the policy check. Holds the socket op table. |
+| `src/ipc.js` | Socket server and client. One JSON request per line, one JSON response per line. |
+| `src/policy.js` | The single allowlist guard, used at both edges. |
+| `src/inbox.js` | Appends every accepted inbound message, reaction and command to `inbox.jsonl`. `wait-reply` checks the backlog before it blocks, so a reply that arrives between `send` and `wait-reply` is not lost. |
+| `src/loader.js` | Module registry. See [MODULES.md](MODULES.md) for the contract. |
+| `src/docs.js`, `scripts/gen-docs.js` | Offline docs index, built from the installed packages. |
+| `src/scaffold.js`, `templates/module.js.tmpl` | `agentbot new-module`. |
+| `modules/` | `reload`, `help`, `docs`, `manage`, `sztab` (see MODULES.md). |
+| `systemd/agentbot.service` | User unit. Shipped, **not enabled**. |
+| `scripts/list-guilds.js` | Lists guild ids and names over REST, used to fill the allowlist. |
 
-The easiest way to get started is using the setup script:
+Runtime files live outside the repo:
+- socket: `$XDG_RUNTIME_DIR/agentbot/agentbot.sock`
+- inbox: `~/.local/state/agentbot/inbox.jsonl`
+- log and pidfile: `~/.local/state/agentbot/bot.log` and `~/.local/state/agentbot/bot.pid`
 
-```bash
-chmod +x setup.sh
-./setup.sh
+The `AGENTBOT_SOCKET`, `AGENTBOT_STATE`, `AGENTBOT_CONFIG` and `AGENTBOT_MODULES` environment variables override these locations. The tests use them.
+
+## Setup
+
+```sh
+npm install
+npm run docs:build      # optional; the index is also built lazily on first `docs` query
+npm test
+bin/agentbot start      # detached; logs to ~/.local/state/agentbot/bot.log
+bin/agentbot status
 ```
 
-The script will:
+Token: `secret-tool lookup service szmelc-discord bot opus`. The bot reads it at runtime. The lookup attributes are set in `config.json` under `tokenLookup`.
 
-1. Check for Node.js and install dependencies (`npm install`)
-2. Create `.env` (if missing) with proper JSON format
-3. Prompt for **bot name** and **bot token**
-4. Automatically add the bot to `config.json`
-5. Offer to start the bot immediately
+## CLI (`bin/agentbot`)
 
-### Manual Setup
-
-If you prefer manual setup:
-
-1. **Install dependencies**
-   ```bash
-   npm install
-   ```
-
-2. **Create `.env`** (JSON format):
-   ```json
-   {
-     "MyBot": "YOUR_BOT_TOKEN_HERE"
-   }
-   ```
-
-3. **Configure `config.json`** — Add your bot under the `bots` object:
-   ```json
-   "bots": {
-     "MyBot": {
-       "modules_folder": "modules",
-       "enabled_modules": [],
-       "disabled_modules": []
-     }
-   }
-   ```
-
-4. **Run the bot**
-   ```bash
-   # Interactive menu
-   node main.js
-
-   # Direct start
-   node main.js --bot MyBot
-
-   # With debug logging
-   node main.js --bot MyBot --debug
-   ```
-
-## Documentation
-
-- **[MODULES.md](MODULES.md)** — Complete documentation for all 26+ modules (highly recommended)
-- **[INTERACTIONS.md](INTERACTIONS.md)** — The interaction standard every module follows (single edited message per result, buttons/select menus/modals, `lib/interactions.js`) — read before writing or editing a module's reply logic
-- **[TODO.md](TODO.md)** — Planned features and development roadmap
-
-## Running Multiple Bots
-
-The bot supports running multiple instances from a single installation:
-
-```json
-// .env
-{
-  "SkyNET": "token1...",
-  "HelperBot": "token2..."
-}
+```
+send <target> [text...] [--file PATH]... [--stdin] [--reply-to ID] [--ping]
+read <target> [--since ID|ISO|10m] [--limit N]
+wait-reply [--target T] [--after ID] [--timeout SEC] [--all]   # exit 2 on timeout
+react <target> <messageId> <emoji>
+thread <target> <name> [--message ID] [--text T]
+embed <target> --title T [--desc D] [--color HEX] [--field "name|value"]...
+inbox [-n N] [--follow]
+guilds | channels [guild] | roles [guild] | perms [channel] [--user ID]
+create-channel <name> [--type text|voice|category|forum] [--parent ID] [--topic T]
+sz ls [kind] [-s status] | sz show ID | sz add KIND "title" [-p P] [-t tags] [-b body]
+status | modules | reload [module] | restart | start | stop | sync-commands
+call <module>.<op> [json-args]
+new-module <name>
+docs <query...> [--limit N] [--rebuild]
 ```
 
-Then start with:
-```bash
-node main.js --bot SkyNET
+Target forms:
+- a channel id;
+- `#name` (searched in the allowlisted guilds);
+- `<guildId>/<name>`;
+- `dm` (the owner);
+- `dm:<userId>` (allowlisted users only).
+
+Add `--json` to get raw JSON output.
+
+Conversation loop for an agent:
+
+```sh
+id=$(bin/agentbot --json send dm "Question?" | jq -r .lastId)
+bin/agentbot wait-reply --after "$id" --timeout 600    # prints Sernik's reply, exit 2 on timeout
 ```
 
-## Module Management
+### Socket protocol
 
-Once the bot is running, use these powerful slash commands:
+Request: `{"v":1,"id":1,"op":"send","args":{"target":"dm","text":"hi"}}\n`
 
-- `/modules list` — See all modules and their status
-- `/modules enable <name>`
-- `/modules disable <name>`
-- `/modules reload` — Hot-reload all commands
+Response: `{"id":1,"ok":true,"result":{...}}\n`, or on failure `{"id":1,"ok":false,"error":"..."}\n`
 
-See `MODULES.md` for the full list of available modules (including powerful ones like `/rm`, `/webhooks`, `/music`, `/shell`, `/info`, etc.).
+Core ops:
+- `ping`, `status`, `modules`, `inbox`
+- `send`, `read`, `wait-reply`, `react`, `thread`
+- `reload`, `restart`, `stop`, `sync-commands`
+- `call` (`{"target":"<module>.<op>","args":{...}}`)
 
-## Requirements
+If the client disconnects, the handler's AbortSignal fires and a pending `wait-reply` is cancelled.
 
-- **Node.js** >=22.12 (required by @discordjs/voice)
-- **yt-dlp** (for `/yt` and `/music` modules)
-- **FFmpeg** (for voice features in `/music`)
-- Appropriate Discord bot permissions (Manage Messages, Manage Webhooks, etc.)
+### Restart
 
-## Docker Support
+`agentbot reload [module]` hot-swaps code without a restart.
 
-Production-ready Docker support is included.
+`agentbot restart` does a full restart:
+- If `agentbot.service` is active, it runs `systemctl --user restart`.
+- Otherwise the bot re-spawns itself detached. Under the unit, the bot exits with code 75 and the unit brings it back (`RestartForceExitStatus=75`).
 
-**Recommended:** Use the interactive manager:
+The unit is shipped but not enabled. To enable it (only with Sernik's OK):
 
-```bash
-chmod +x docker.sh
-./docker.sh
+```sh
+ln -s "$PWD/systemd/agentbot.service" ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now agentbot.service
 ```
 
-It handles:
-- Choosing which bot from your JSON `.env`
-- Building with the correct Node 22 + yt-dlp + ffmpeg image
-- Creating the clean `./docker/` volume layout
-- Permanently setting `container_name` + `--bot` argument (no reverting)
-- Injecting the JSON `.env` safely via `docker cp` after start (never as a volume)
+## Security model
 
-**Key design guarantees:**
-- `.env` (JSON tokens) is **never** a bind mount or volume.
-- Docker Compose is explicitly told to ignore the local `.env` (`--env-file /dev/null`).
-- All persistent data lives only under `./docker/{logs,downloads,backups,dm-logs,config}`.
-- Runs as non-root `node` user after volume permissions are fixed at startup.
-- Uses `node:22-alpine` (satisfies `@discordjs/voice` requirement).
+- **Token.** It is read from the keyring at runtime. It is never written to disk, env, config, logs or the socket. It is a non-enumerable property, and `status` never serializes the client. The `sz` child processes do not get it.
+- **Allowlist, fail closed** (`config.json`):
+  - `allowedGuilds` (Zaplecze.exe) and `allowedUsers` (Sernik). `deniedGuilds` (𝐒𝐳𝐦𝐞𝐥𝐜™) always wins.
+  - Inbound: messages, reactions and interactions from anyone or anywhere else are dropped silently.
+  - Outbound: every send, read, react, thread, embed and channel creation must resolve to an allowlisted guild channel or to a DM with an allowlisted user.
+  - Slash commands are registered **per guild**, on the allowlisted guilds only. There are never global commands.
+  - Mentions are disabled by default (`allowedMentions: { parse: [] }`).
+- **Owner only.** Module commands default to `ownerOnly: true` (user id 818166724641030193).
+- **No code from Discord.**
+  - There is no eval and no shell. New code only arrives as files the agent writes locally, which are loaded with `reload`.
+  - The old `shell.js`, `file_upload.js` (host file exfiltration) and `settings.js` (it could rewrite the allowlist from Discord) are not carried over.
+  - The SZTAB bridge runs `sz` via `execFile` with a fixed argv built from validated fields. Kinds are an enum. Values starting with `-` are rejected. Secrets (`S-*`, kind `secret`) are refused.
+- **Local control.** The socket directory is 0700 and the socket is 0600. Only the same Unix user can drive the bot.
 
-### Quick Start
+## Privileged intents
 
-```bash
-./docker.sh
-# Then choose option 1 (Up)
-```
-
-See the full "Docker Support" section inside the interactive `docker.sh` help or the comments in `Dockerfile` / `docker-compose.yml` for advanced usage.
-
-### Why this approach?
-
-Earlier attempts that mounted `.env` or temporarily renamed it to `.env.bak` caused `EISDIR` crashes (`main.js` saw a directory instead of the JSON file). The current design (copy after start + `--env-file /dev/null`) completely eliminates that class of problem.
-
-## Contributing
-
-- New modules go into `modules/`
-- Follow the existing pattern (export `{ data, execute }`, and optionally `handleComponent`/`handleModal` — see below)
-- Use `client.isAdmin()` for privileged actions
-- Document new modules in `MODULES.md`
-- Follow the reply/component/modal standard in **[INTERACTIONS.md](INTERACTIONS.md)** — one edited message per result, via the shared helpers in `lib/interactions.js`
-
-## Status
-
-This is a complete, modern rewrite of the original Python bot in Node.js (discord.js v14, slash commands only). All major modules have been ported and improved, with rich admin tooling and first-class Docker support.
-
-For the exhaustive per-module reference, see **[MODULES.md](MODULES.md)**.
-
----
-
-"Not as good as other bots, but good enough!"
+The bot requests `MessageContent`. If that intent is not enabled for the app in the developer portal (close code 4014), the bot falls back to running without it and says so in `status`. In that mode, only DMs and mentions carry message text.
