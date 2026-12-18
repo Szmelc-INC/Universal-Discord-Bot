@@ -1,36 +1,11 @@
 {
-  "admins": [
-    "818166724641030193"
-  ],
-  "adminRoles": [
-    "1180412519190364202"
-  ],
-  "blacklist": {
-    "users": [
-      "343106022912819201"
-    ],
-    "roles": [],
-    "guilds": []
-  },
-  "values": {},
-  "limits": {
-    "maxMessageLength": 3999,
-    "maxFileSize": 10485760,
-    "maxFiles": 10,
-    "strategy": "truncate"
-  },
-  "bots": {
-    "SkyNET": {
-      "modules_folder": "modules",
-      "enabled_modules": [],
-      "disabled_modules": []
-    },
-    "bot2": {
-      "modules_folder": "modules",
-      "enabled_modules": [],
-      "disabled_modules": [
-        "examplemodule"
-      ]
-    }
-  }
+  "ownerId": "818166724641030193",
+  "allowedUsers": ["818166724641030193"],
+  "allowedGuilds": ["1510884964382806176"],
+  "deniedGuilds": ["940431029037072416"],
+  "tokenLookup": ["service", "szmelc-discord", "bot", "opus"],
+  "intents": { "messageContent": true },
+  "modules": { "disabled": [] },
+  "sztab": { "bin": "~/.local/bin/sz", "actor": "agentbot" },
+  "inbox": { "backlog": 500 }
 }

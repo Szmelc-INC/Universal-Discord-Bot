@@ -1,0 +1,25 @@
+# systemd USER unit for agent-bot. Shipped, NOT enabled.
+# Install (needs Sernik's OK):
+#   ln -s "$PWD/systemd/agentbot.service" ~/.config/systemd/user/agentbot.service
+#   systemctl --user daemon-reload && systemctl --user enable --now agentbot.service
+# The token comes from the session keyring (secret-tool), so the keyring must
+# be unlocked in the user session the unit runs in.
+[Unit]
+Description=agent-bot: agent-native Discord bot (local control socket)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects-4/DISCORD-DEV/agent-bot
+ExecStart=/usr/bin/node %h/Projects-4/DISCORD-DEV/agent-bot/main.js
+Environment=AGENTBOT_SYSTEMD=1
+# `agentbot restart` from inside the bot exits with 75 -> systemd restarts it.
+Restart=on-failure
+RestartForceExitStatus=75
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

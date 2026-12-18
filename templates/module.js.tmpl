@@ -1,0 +1,40 @@
+'use strict';
+// Module: __NAME__  (scaffolded by `agentbot new-module __NAME__`)
+// Edit, then `agentbot reload __NAME__`. See MODULES.md for the contract.
+// Rules: no eval / shell of Discord input; all sends go through ctx.core
+// (which enforces the guild/user allowlist).
+const { SlashCommandBuilder, MessageFlags } = require('discord.js');
+
+module.exports = {
+  name: '__NAME__',
+  description: 'TODO: describe __NAME__',
+  ownerOnly: true,
+
+  // Slash command, registered on allowlisted guilds only.
+  data: new SlashCommandBuilder()
+    .setName('__NAME__')
+    .setDescription('TODO: describe /__NAME__')
+    .addStringOption(o => o.setName('text').setDescription('Some text').setRequired(false)),
+
+  async execute(interaction, ctx) {
+    const text = interaction.options.getString('text') || 'hello';
+    await interaction.reply({ content: `__NAME__ says: ${text}`, flags: MessageFlags.Ephemeral });
+  },
+
+  // Local ops: `agentbot call __NAME__.hello '{"who":"Sernik"}'`
+  ops: {
+    async hello(args, ctx) {
+      return { module: ctx.name, greeting: `hello ${args.who || 'world'}`, version: VERSION };
+    },
+  },
+
+  // Events are dispatched by the core after the allowlist filter.
+  events: {
+    // async messageCreate(message, ctx) {},
+  },
+
+  async init(ctx) { ctx.log('init'); },
+  async dispose(ctx) { ctx.log('dispose'); },
+};
+
+const VERSION = 1;

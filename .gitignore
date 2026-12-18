@@ -1,30 +1,11 @@
 node_modules/
-package-lock.json
-
-# Bot tokens (JSON format - never commit)
+docs/generated/
 .env
-.env.bak
 .env.*
-
-# Docker runtime / persistent data (volumes live here)
-docker/
-docker/*
-!docker/.gitkeep
-
-# Legacy / stray data dirs from previous bad mounts (clean these)
-backups/
-dm-logs/
-exports/
-logs/
-.downloads/
-
-# OS / Editor
+*.log
 .DS_Store
-Thumbs.db
 *.swp
 *~
-
-# Dev only
 .vscode/
 .idea/
-*.log
+test/.tmp-*/

@@ -1,0 +1,292 @@
+#!/usr/bin/env node
+'use strict';
+// agentbot: local control CLI for the running bot (unix socket, NDJSON).
+// Run `agentbot help` for usage.
+const fs = require('node:fs');
+const path = require('node:path');
+const { parseArgs } = require('node:util');
+const { spawn, execFileSync } = require('node:child_process');
+
+const ROOT = path.resolve(__dirname, '..');
+const paths = require(path.join(ROOT, 'src', 'paths'));
+const ipc = require(path.join(ROOT, 'src', 'ipc'));
+
+const USAGE = `agentbot: control the agent Discord bot over its local socket
+
+Messaging
+  send <target> [text...] [--file PATH]... [--stdin] [--reply-to ID] [--ping]
+  read <target> [--since ID|ISO|10m] [--limit N]
+  wait-reply [--target T] [--after ID] [--timeout SEC] [--all]
+  react <target> <messageId> <emoji>
+  thread <target> <name> [--message ID] [--text T]
+  embed <target> --title T [--desc D] [--color HEX] [--url U] [--field "name|value"]... [--footer F]
+  inbox [-n N] [--follow]            (reads the JSONL inbox file directly)
+
+Management (owner tools, allowlisted guilds only)
+  guilds | channels [guild] | roles [guild] | perms [channel] [--user ID]
+  create-channel <name> [--type text|voice|category|forum] [--parent ID] [--topic T] [--guild ID]
+  sz ls [args...] | sz show ID | sz add KIND "title" [-p P] [-t tags] [-b body]
+
+Bot lifecycle / development
+  status | modules | reload [module] | restart | start | stop | sync-commands
+  call <module>.<op> [json-args]
+  new-module <name>                   write modules/<name>.js from the template
+  docs <query...> [--limit N] [--rebuild]
+
+Targets: channel id, #name, <guildId>/<name>, dm (owner), dm:<userId>.
+Global: --json (raw JSON output), --socket PATH. Socket: ${paths.socketPath()}`;
+
+function die(msg, code = 1) { process.stderr.write(`agentbot: ${msg}\n`); process.exit(code); }
+
+let JSON_OUT = false;
+let SOCKET = paths.socketPath();
+
+const call = (op, args = {}, opts) => ipc.request(SOCKET, op, args, opts);
+
+function fmtMsg(m) {
+  if (!m) return '(none)';
+  const t = (m.ts || '').replace('T', ' ').slice(0, 19);
+  const where = m.kind === 'dm' ? 'DM' : `#${m.channelName || m.channelId}`;
+  const att = (m.attachments || []).map(a => ` [file ${a.name} ${a.url}]`).join('');
+  const kind = m.kind === 'reaction' ? ' reacted' : m.kind === 'command' ? ' ran' : '';
+  return `[${t}] ${where} ${m.author?.name || m.author?.id}${kind}: ${m.content}${att}  (id=${m.id}${m.replyTo ? ` reply-to=${m.replyTo}` : ''})`;
+}
+
+function out(result, fmt) {
+  if (JSON_OUT || !fmt) console.log(JSON.stringify(result, null, 2));
+  else console.log(fmt(result));
+}
+
+async function readStdin() {
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function opts(argv, options) {
+  return parseArgs({ args: argv, options: { json: { type: 'boolean' }, socket: { type: 'string' }, ...options }, allowPositionals: true, strict: true });
+}
+
+async function waitAlive(timeoutMs, notPid) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    try {
+      const r = await call('ping', {}, { timeoutMs: 2000 });
+      if (!notPid || r.pid !== notPid) return r;
+    } catch {}
+    await new Promise(r => setTimeout(r, 500));
+  }
+  return null;
+}
+
+function unitActive() {
+  try { execFileSync('/usr/bin/systemctl', ['--user', 'is-active', '--quiet', 'agentbot.service'], { stdio: 'ignore' }); return true; }
+  catch { return false; }
+}
+
+const commands = {
+  async help() { console.log(USAGE); },
+
+  async send(argv) {
+    const { values: v, positionals: p } = opts(argv, {
+      file: { type: 'string', multiple: true }, stdin: { type: 'boolean' }, 'reply-to': { type: 'string' }, ping: { type: 'boolean' },
+    });
+    const [target, ...words] = p;
+    if (!target) die('usage: send <target> [text...] [--file PATH] [--stdin]');
+    let text = words.join(' ');
+    if (v.stdin || text === '-') text = await readStdin();
+    const files = (v.file || []).map(f => path.resolve(f));
+    const r = await call('send', { target, text, files, replyTo: v['reply-to'], ping: !!v.ping });
+    out(r, x => `sent ${x.ids.length} message(s) to ${x.channelId}; last id ${x.lastId}`);
+  },
+
+  async read(argv) {
+    const { values: v, positionals: [target] } = opts(argv, { since: { type: 'string' }, limit: { type: 'string', short: 'n' } });
+    if (!target) die('usage: read <target> [--since ...] [--limit N]');
+    const r = await call('read', { target, since: v.since, limit: v.limit ? Number(v.limit) : 20 });
+    out(r, list => list.map(fmtMsg).join('\n') || '(no messages)');
+  },
+
+  async 'wait-reply'(argv) {
+    const { values: v } = opts(argv, { target: { type: 'string' }, after: { type: 'string' }, timeout: { type: 'string' }, all: { type: 'boolean' } });
+    const timeout = v.timeout ? Number(v.timeout) : 300;
+    const r = await call('wait-reply', { target: v.target, after: v.after, timeout, all: !!v.all }, { timeoutMs: (timeout + 15) * 1000 });
+    out(r, x => (x.timedOut ? 'timeout: no reply' : fmtMsg(x.message)));
+    if (r.timedOut) process.exitCode = 2;
+  },
+
+  async react(argv) {
+    const { positionals: [target, messageId, emoji] } = opts(argv, {});
+    if (!emoji) die('usage: react <target> <messageId> <emoji>');
+    out(await call('react', { target, messageId, emoji }), () => 'ok');
+  },
+
+  async thread(argv) {
+    const { values: v, positionals: [target, ...name] } = opts(argv, { message: { type: 'string' }, text: { type: 'string' } });
+    if (!target || !name.length) die('usage: thread <target> <name> [--message ID] [--text T]');
+    out(await call('thread', { target, name: name.join(' '), messageId: v.message, text: v.text }), x => `thread ${x.threadId} "${x.name}"`);
+  },
+
+  async embed(argv) {
+    const { values: v, positionals: [target] } = opts(argv, {
+      title: { type: 'string' }, desc: { type: 'string' }, color: { type: 'string' }, url: { type: 'string' },
+      field: { type: 'string', multiple: true }, footer: { type: 'string' },
+    });
+    if (!target) die('usage: embed <target> --title T [--desc D] ...');
+    const args = { target, title: v.title, description: v.desc, color: v.color, url: v.url, footer: v.footer,
+      fields: (v.field || []).map(f => { const [name, ...rest] = f.split('|'); return { name, value: rest.join('|') || '​' }; }) };
+    out(await call('call', { target: 'manage.embed', args }), x => `embed sent: ${x.lastId}`);
+  },
+
+  async inbox(argv) {
+    const { values: v } = opts(argv, { n: { type: 'string', short: 'n' }, follow: { type: 'boolean', short: 'f' } });
+    const file = paths.inboxFile();
+    const n = Number(v.n || 20);
+    const show = line => { try { const m = JSON.parse(line); console.log(fmtLine(m)); } catch {} };
+    const fmtLine = m => (JSON_OUT ? JSON.stringify(m) : fmtMsg(m));
+    let size = 0;
+    if (fs.existsSync(file)) {
+      const text = fs.readFileSync(file, 'utf8');
+      size = Buffer.byteLength(text);
+      text.split('\n').filter(Boolean).slice(-n).forEach(show);
+    } else if (!v.follow) return console.log('(inbox empty)');
+    if (!v.follow) return;
+    let partial = '';
+    fs.watchFile(file, { interval: 500 }, st => {
+      if (st.size < size) size = 0;
+      if (st.size === size) return;
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(st.size - size);
+      fs.readSync(fd, buf, 0, buf.length, size);
+      fs.closeSync(fd);
+      size = st.size;
+      const lines = (partial + buf.toString('utf8')).split('\n');
+      partial = lines.pop();
+      lines.filter(Boolean).forEach(show);
+    });
+  },
+
+  async guilds(argv) { opts(argv, {}); out(await call('call', { target: 'manage.guilds' }), l => l.map(g => `${g.id}  ${g.allowed ? 'ALLOWED' : 'ignored'}  ${g.name}`).join('\n')); },
+  async channels(argv) {
+    const { positionals: [guild] } = opts(argv, {});
+    out(await call('call', { target: 'manage.channels', args: { guild } }), l => l.map(c => `${c.id}  ${c.type.padEnd(14)} ${c.parent ? `${c.parent}/` : ''}${c.name}`).join('\n'));
+  },
+  async roles(argv) {
+    const { positionals: [guild] } = opts(argv, {});
+    out(await call('call', { target: 'manage.roles', args: { guild } }), l => l.map(r => `${r.id}  pos=${r.position}  ${r.name}  [${r.permissions.length} perms]`).join('\n'));
+  },
+  async perms(argv) {
+    const { values: v, positionals: [channel] } = opts(argv, { user: { type: 'string' }, guild: { type: 'string' } });
+    out(await call('call', { target: 'manage.perms', args: { channel, user: v.user, guild: v.guild } }));
+  },
+  async 'create-channel'(argv) {
+    const { values: v, positionals: [name] } = opts(argv, { type: { type: 'string' }, parent: { type: 'string' }, topic: { type: 'string' }, guild: { type: 'string' } });
+    if (!name) die('usage: create-channel <name> [--type text] [--parent ID] [--topic T]');
+    out(await call('call', { target: 'manage.createChannel', args: { name, type: v.type, parent: v.parent, topic: v.topic, guild: v.guild } }), c => `created ${c.type} ${c.id} #${c.name}`);
+  },
+
+  async sz(argv) {
+    const [sub, ...rest] = argv;
+    if (sub === 'ls') return out(await call('call', { target: 'sztab.ls', args: { argv: rest } }), r => r.output);
+    if (sub === 'show') return out(await call('call', { target: 'sztab.show', args: { id: rest[0] } }), r => r.output);
+    if (sub === 'add') {
+      const { values: v, positionals: [kind, ...title] } = parseArgs({ args: rest, options: { p: { type: 'string' }, t: { type: 'string' }, b: { type: 'string' } }, allowPositionals: true });
+      return out(await call('call', { target: 'sztab.add', args: { kind, title: title.join(' '), prio: v.p, tags: v.t, body: v.b } }), r => r.output);
+    }
+    die('usage: sz ls|show|add ...');
+  },
+
+  async status(argv) {
+    opts(argv, {});
+    out(await call('status'), s => [
+      `bot      ${s.bot.tag} (${s.bot.id}) pid ${s.pid} up ${s.uptimeSec}s ws ${s.wsPingMs}ms${s.systemd ? ' [systemd]' : ''}`,
+      `intent   MessageContent: ${s.messageContentIntent ? 'on' : 'OFF (only DMs/mentions carry content)'}`,
+      ...s.guilds.map(g => `guild    ${g.id} ${g.allowed ? 'ALLOWED' : 'ignored'} ${g.name}`),
+      `socket   ${s.socket}`, `inbox    ${s.inbox}`, `lastSent ${s.lastSentId || '-'}`,
+      `modules  ${s.modules.join(', ')}`,
+    ].join('\n'));
+  },
+
+  async modules(argv) {
+    opts(argv, {});
+    out(await call('modules'), l => l.map(m => `${m.loaded ? 'ok ' : m.disabled ? 'off' : 'ERR'} ${m.name.padEnd(14)} v${m.version ?? '-'} cmds=[${m.commands}] ops=[${m.ops}]${m.error ? `  error: ${m.error}` : ''}`).join('\n'));
+  },
+
+  async reload(argv) {
+    const { positionals: [module] } = opts(argv, {});
+    const r = await call('reload', { module }, { timeoutMs: 60000 });
+    out(r, x => [...x.results.map(m => `${m.ok ? 'ok ' : 'ERR'} ${m.name}${m.ok ? ` v${m.version}` : `: ${m.error}${m.kept ? ' (previous version kept)' : ''}`}`),
+      x.commands?.error ? `commands: sync failed: ${x.commands.error}` : `commands: ${x.commands.changed ? `synced ${x.commands.count}` : 'unchanged'}`].join('\n'));
+    if (r.results.some(m => !m.ok)) process.exitCode = 3;
+  },
+
+  async 'sync-commands'() { out(await call('sync-commands', {}, { timeoutMs: 60000 })); },
+
+  async call(argv) {
+    const { positionals: [target, json] } = opts(argv, {});
+    if (!target) die('usage: call <module>.<op> [json-args]');
+    let args = {};
+    if (json) { try { args = JSON.parse(json); } catch { die('json-args is not valid JSON'); } }
+    out(await call('call', { target, args }, { timeoutMs: 120000 }));
+  },
+
+  async start() {
+    try { const r = await call('ping', {}, { timeoutMs: 2000 }); return console.log(`already running (pid ${r.pid})`); } catch {}
+    if (unitActive()) return console.log('agentbot.service is active under systemd');
+    fs.mkdirSync(paths.stateDir(), { recursive: true, mode: 0o700 });
+    const fd = fs.openSync(paths.logFile(), 'a');
+    const child = spawn(process.execPath, [path.join(ROOT, 'main.js')], { detached: true, stdio: ['ignore', fd, fd], cwd: ROOT });
+    child.unref();
+    const r = await waitAlive(90000);
+    if (!r) die(`bot did not come up; see ${paths.logFile()}`);
+    console.log(`started pid ${r.pid}; log ${paths.logFile()}`);
+  },
+
+  async stop() {
+    if (unitActive()) { execFileSync('/usr/bin/systemctl', ['--user', 'stop', 'agentbot.service'], { stdio: 'inherit' }); return console.log('stopped agentbot.service'); }
+    const r = await call('stop');
+    console.log(`stopping pid ${r.pid}`);
+  },
+
+  async restart() {
+    if (unitActive()) {
+      execFileSync('/usr/bin/systemctl', ['--user', 'restart', 'agentbot.service'], { stdio: 'inherit' });
+      const r = await waitAlive(90000);
+      return console.log(r ? `restarted under systemd, pid ${r.pid}` : 'restart issued; bot not answering yet');
+    }
+    let old;
+    try { old = await call('ping', {}, { timeoutMs: 3000 }); }
+    catch { die('bot is not running and agentbot.service is not active (not enabled; ask before enabling). Use `agentbot start`.'); }
+    const r0 = await call('restart');
+    const r = await waitAlive(90000, old.pid);
+    console.log(r ? `restarted (${r0.mode}): pid ${old.pid} -> ${r.pid}` : `restart issued (${r0.mode}); bot not answering yet, see ${paths.logFile()}`);
+  },
+
+  async 'new-module'(argv) {
+    const { positionals: [name] } = opts(argv, {});
+    const { createModule } = require(path.join(ROOT, 'src', 'scaffold'));
+    const file = createModule(name, paths.MODULES_DIR);
+    console.log(`wrote ${file}\nnext: edit it, then \`agentbot reload ${name}\` and try \`agentbot call ${name}.hello\` or /${name}`);
+  },
+
+  async docs(argv) {
+    const { values: v, positionals } = opts(argv, { limit: { type: 'string', short: 'n' }, rebuild: { type: 'boolean' } });
+    const docs = require(path.join(ROOT, 'src', 'docs'));
+    if (v.rebuild) console.error(`rebuilt: ${docs.build().entries} entries`);
+    if (!positionals.length) { if (!v.rebuild) die('usage: docs <query...>'); return; }
+    const hits = docs.search(positionals.join(' '), { limit: Number(v.limit || 8) });
+    out(hits, h => h.map(docs.render).join('\n\n') || '(no matches)');
+  },
+};
+
+(async () => {
+  const argv = process.argv.slice(2);
+  const gi = argv.indexOf('--json');
+  if (gi >= 0) { JSON_OUT = true; argv.splice(gi, 1); }
+  const si = argv.indexOf('--socket');
+  if (si >= 0) { SOCKET = argv[si + 1]; argv.splice(si, 2); }
+  const [cmd = 'help', ...rest] = argv;
+  const fn = commands[cmd === '-h' || cmd === '--help' ? 'help' : cmd];
+  if (!fn) die(`unknown command "${cmd}"; try \`agentbot help\``);
+  await fn(rest);
+})().catch(e => die(e.message, e.code === 'ENOTRUNNING' ? 4 : 1));
