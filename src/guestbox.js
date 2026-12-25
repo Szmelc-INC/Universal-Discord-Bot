@@ -601,7 +601,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   // The list or nothing. Nobody is asked.
   async decide(id, host) {
     const m = this.meta(id);
-    return m.profile.net === true && egress.matchesDomain(this.settings.get('netAllow', { bot: m.bot }), host);
+    return m.profile.net === true && egress.matchesDomain(this.settings.get('guestNetAllow', { bot: m.bot }), host);
   }
 
   // ---- lifecycle -------------------------------------------------------------------

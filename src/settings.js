@@ -30,6 +30,11 @@ const SCHEMA = {
   // guests
   guestModel: def('guests', 'text', 'wrapi:auto', 'Model for guests who may not choose one', 'Model dla gości, którzy nie mogą wybierać', { pattern: MODEL }),
   guestPersona: def('guests', 'text', '', 'Extra system prompt for runs of guests (they can make the bot repeat it)', 'Dodatkowy system prompt dla gości (mogą go z bota wyciągnąć)', { long: true, max: 4000 }),
+  guestNetAllow: def('guests', 'list', [
+    'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org',
+    'crates.io', '*.crates.io', 'proxy.golang.org', 'sum.golang.org', 'nodejs.org',
+  ], 'Domains guests with network may reach (own list; the owner\'s netAllow never applies to guests)',
+  'Domeny dostępne gościom z siecią (osobna lista; netAllow właściciela nigdy nie dotyczy gości)', { pattern: /^(\*\.)?([a-z0-9-]+\.)+[a-z0-9-]{2,}$/, long: true }),
   guestConcurrent: def('guests', 'int', 2, 'Runs of guests at the same time, besides the owner\'s', 'Ile przebiegów gości naraz, poza przebiegami właściciela', { min: 1, max: 6, global: true }),
   guestRunsPerHour: def('guests', 'int', 60, 'Runs per hour, all guests together (0 = none)', 'Przebiegi na godzinę, wszyscy goście łącznie (0 = wcale)', { min: 0, max: 1000, global: true }),
   // tools

@@ -23,7 +23,7 @@ const ipc = require('../src/ipc');
 const PROFILE = { write: true, net: false, jobs: false, memoryMb: 256, cpuPct: 200, tasksMax: 64, diskMb: 32, execTimeoutSec: 30 };
 const runRoot = path.join(process.env.XDG_RUNTIME_DIR || TMP, `agentbot-gtest-${process.pid}`); // sockets need a short path
 const socketPath = path.join(runRoot, 'bot.sock');
-const settings = new Settings({ file: path.join(TMP, 'g-settings.json'), config: normalize({ ownerId: OWNER, settings: { netAllow: ['ok.example.com'] } }) });
+const settings = new Settings({ file: path.join(TMP, 'g-settings.json'), config: normalize({ ownerId: OWNER, settings: { netAllow: ['ok.example.com'], guestNetAllow: ['ok.example.com'] } }) });
 const web = http.createServer((q, s) => s.end(`HELLO ${q.headers.host}`)).listen(0, '127.0.0.1');
 const log = [];
 const make = (o = {}) => new Boxes({
@@ -106,6 +106,31 @@ test('boxes: forwarding by id, profiles, failing closed', async () => {
   await b.guests.sweep(Date.now() + 2.5 * 86400e3);
   assert.ok(!b.has(g));
   await b.remove(h);
+});
+
+test('guest: network allowlist is its own, narrower than the owner\'s', () => {
+  // A fresh facade on default settings: the owner's netAllow keeps github etc.,
+  // guests get guestNetAllow, which must not include the general-purpose,
+  // upload-capable hosts and must not be widened by the owner's own list.
+  const s = new Settings({ file: path.join(TMP, 'gn-settings.json'), config: normalize({ ownerId: OWNER }) });
+  const gb = make({ settings: s, guestRoot: path.join(TMP, 'gn-boxes') });
+  const g = gb.createGuest({ name: 'n', bot: 'agents', owner: '1', profile: { ...PROFILE, net: true } }).id;
+  const d = host => gb.decide(g, host);
+  return (async () => {
+    assert.equal(await d('registry.npmjs.org'), true, 'package registries stay allowed for guests');
+    assert.equal(await d('pypi.org'), true);
+    assert.equal(await d('github.com'), false, 'guests may not reach github.com (data upload channel)');
+    assert.equal(await d('raw.githubusercontent.com'), false);
+    // The owner widening their own sandbox allowlist must not touch guests.
+    s.set('netAllow', ['evil.example.com', 'github.com', 'registry.npmjs.org'], 'global');
+    assert.equal(await d('evil.example.com'), false, 'owner netAllow does not leak to guests');
+    assert.equal(await d('github.com'), false);
+    // The guest list, and only it, controls guests.
+    s.set('guestNetAllow', ['evil.example.com'], 'global');
+    assert.equal(await d('evil.example.com'), true);
+    assert.equal(await d('registry.npmjs.org'), false, 'guestNetAllow replaces, it is the whole list');
+    await gb.remove(g);
+  })();
 });
 
 const { pins } = b.guests;
