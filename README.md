@@ -4,6 +4,14 @@ A powerful, modular Discord bot written in Node.js with modern slash commands, d
 
 **Website:** <https://szmelc-inc.github.io/Universal-Discord-Bot/> (branches: `main` Node.js, `python` legacy, `agent` agent framework)
 
+## Experimental branch
+
+This branch is `main` plus modules that are still being tried out. An empty `enabled_modules` list loads all of them, so
+add the ones you do not want to `disabled_modules`.
+
+- `democracy`: members vote on server changes, settings in `config/democracy.json`
+- `incwel-69`: a joke calculator that counts with member timeouts, see `INCWEL-69.md`
+
 ## Features
 
 - 📦 **Fully modular** — Every feature is a standalone `.js` file in `modules/`
