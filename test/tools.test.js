@@ -270,3 +270,14 @@ test('surface: a mention allows one user and nothing else', async () => {
   await s.post({ content: 'x' });
   assert.deepEqual(sent.map(p => p.allowedMentions), [{ parse: [], repliedUser: false, users: [MATE] }, { parse: [], repliedUser: false }]);
 });
+
+test('Run code: the owner runs code of others in a guest box, their own on the host', async () => {
+  const { app, cmd } = await start();
+  const code = { content: '```sh\nid\n```' };
+  await cmd(OWNER, 'Run code', {}, { targetMessage: msg(code.content) });
+  await cmd(OWNER, 'Run code', {}, { targetMessage: msg(code.content, { author: { id: OWNER, username: 'o', bot: false } }) });
+  const [foreign, own] = app.sandboxes.calls.filter(c => c[0] === 'exec').map(c => app.sandboxes.meta(c[1]));
+  assert.equal(foreign.owner, OWNER);
+  assert.ok(foreign.profile.memoryMb <= 1024);
+  assert.equal(own.owner ?? null, null);
+});

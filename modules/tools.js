@@ -75,7 +75,7 @@ async function menu(i, ctx, name) {
     if (!block) throw new Refusal(L('There is no code block (```) in this message.', 'W tej wiadomości nie ma bloku kodu (```).'));
     if (!block.lang) throw new Refusal(`${L('I cannot run this language. I know', 'Nie umiem uruchomić tego języka. Znam')}: ${Object.keys(FENCES).join(', ')}`);
     // The loaded instance: its buttons look up the run in its own memory.
-    return ctx.app.bot(ctx.bot).loader.get('sandbox').mod.runCode(i, ctx, { id: '-', lang: block.lang, src: block.src });
+    return ctx.app.bot(ctx.bot).loader.get('sandbox').mod.runCode(i, ctx, { id: '-', lang: block.lang, src: block.src, foreign: !ctx.policy.isOwner(m.author?.id) });
   }
   const { pl, prompt, model } = MENU[name];
   const url = /^https:\/\/discord\.com\/[\w/@-]+$/.test(m.url || '') ? ` · ${m.url}` : '';
