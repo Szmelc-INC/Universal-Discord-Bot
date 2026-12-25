@@ -43,6 +43,11 @@ function card(components, { color, files, ephemeral = false } = {}) {
   };
 }
 
+// Shows where a link leads: [label](https://x) becomes [label] https://x). For
+// what guests make a bot say; same length, so no limit is exceeded.
+const openLinks = v => (Array.isArray(v) ? v.map(openLinks) : !v || typeof v !== 'object' || Buffer.isBuffer(v) ? v
+  : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'content' && typeof x === 'string' ? x.replace(/\]\((?=\s*<?\s*[a-z][a-z0-9+.-]*:)/gi, '] ') : k === 'components' || k === 'accessory' ? openLinks(x) : x])));
+
 // Panels are private: opened as an ephemeral reply, then updated in place.
 function show(i, payload) {
   const inPanel = i.isMessageComponent?.() && i.message.flags.has(EPHEMERAL);
@@ -92,7 +97,10 @@ const bytes = n => (n === null ? '? B' : n < 1024 ? `${n} B` : n < 1 << 20 ? `${
 const tokens = n => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(2)}M`);
 const ago = iso => `<t:${Math.floor(Date.parse(iso) / 1000)}:R>`;
 
+// Pick server members; the ids arrive in i.values.
+const userSelect = (id, placeholder, extra = {}) => ({ type: 1, components: [{ type: 5, custom_id: id, placeholder: clip(placeholder, 150), ...extra }] });
+
 module.exports = {
   V2, EPHEMERAL, TEXT_BUDGET, clip, oneLine, code, fence, plain, text, small, sep, row, button, link, option, select, section, thumb, gallery, file,
-  container, card, show, field, input, pick, upload, modal, splitMarkdown, lang, desc, duration, bytes, tokens, ago,
+  container, card, openLinks, show, field, input, pick, upload, modal, splitMarkdown, lang, desc, duration, bytes, tokens, ago, userSelect,
 };

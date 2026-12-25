@@ -3,15 +3,26 @@
 // directory. WRAPI brings its own confinement (files through os.Root, commands
 // in bubblewrap without network, secrets masked, .git read-only); it runs as a
 // unit in the sandbox's slice, so our limits and Stop apply to it as well.
+// For guests its commands run in their gVisor box instead (--runner).
 const { clip, oneLine } = require('./ui');
 
-function context({ locale, inbox, files, persona }) {
+function context({ inbox, files, persona, standing, guest }) {
   return [
-    `You work for one owner who writes to you on Discord. Answer in the language of the task (interface language: ${locale}).`,
-    'Your @done summary is the complete answer the owner sees: put the result itself there, in Discord Markdown (headings, bold, lists, fenced code; no tables, no HTML), under 3000 characters. If the task is a question, answer it there without touching files.',
-    files ? `Files from the owner are readable by commands in ${inbox}.` : '',
+    guest ? 'You are a helpful assistant on a Discord server.' : 'You work for one owner who writes to you on Discord.',
+    standing,
+    'Your @done summary is the complete answer they see: put the result itself there, in Discord Markdown (headings, bold, lists, fenced code; no tables, no HTML), under 3000 characters. If the task is a question, answer it there without touching files.',
+    guest && !guest.write ? 'The directory is read-only; commands may write to /tmp.' : '',
+    files ? `Attached files are readable by commands in ${inbox}.` : '',
     persona,
   ].filter(Boolean).join('\n');
+}
+
+// How commands of a guest's agent get into the box. No box, no run: without
+// --runner they would run in WRAPI's bubblewrap, on our kernel.
+function guestFlags(run) {
+  const runner = run.box.runner(run.id);
+  if (!runner?.length || runner.some(a => !a || /\s/.test(a))) throw new Error('this box has no usable runner');
+  return ['-runner', runner.join(' '), '-run-timeout', `${run.guest.execTimeoutSec}s`, ...(run.guest.helpers ? [] : ['-depth', '0'])];
 }
 
 function argv(run, bin) {
@@ -20,11 +31,12 @@ function argv(run, bin) {
   // Chains answer a question; they get no directory.
   if (driver.startsWith('chain/')) {
     return [bin, 'chain', '-json', '-time', `${run.timeoutMin}m`, '-patience', '3m',
-      '-context', `Write in the language of the owner's text (interface language: ${run.locale}). Markdown without tables.`, 'run', driver.slice(6), '-'];
+      '-context', `${run.standing}\nThe text to work on is the message block; leave the header and tags out of the answer. Markdown without tables.`, 'run', driver.slice(6), '-'];
   }
   return [bin, 'agent', '-C', run.work, '-json', '-steps', String(run.maxTurns), '-timeout', `${run.timeoutMin}m`, '-patience', '3m',
     ...(driver === 'auto' ? [] : ['-driver', driver]), // without a driver WRAPI picks for agents itself
-    ...(run.readOnly ? ['-read-only'] : []), ...(run.files ? ['-ro', run.inbox] : []),
+    ...(run.readOnly ? ['-read-only'] : []),
+    ...(run.guest ? guestFlags(run) : run.files ? ['-ro', run.inbox] : []), // a guest's box shows its inbox itself
     '-context', context(run), '-'];
 }
 

@@ -56,6 +56,8 @@ test('sandbox isolation, limits, jobs and files', { skip: !usable && 'needs bwra
   let r = await sh(`cat ${secret}; ls -A /home /root /run /etc/shadow 2>&1; cat /proc/1/cmdline | head -c 5; exit 3`);
   assert.equal(r.code, 3);
   assert.doesNotMatch(r.output, /TOPSECRET|\.ssh|shadow:/);
+  r = await sh('x=5; echo "${x} $x $$" $HOME');
+  assert.match(r.output, /^5 5 \d+ \//, 'variables belong to bash, not to systemd');
   r = await sh('env');
   assert.doesNotMatch(r.output, /DISCORD|TOKEN|DBUS|WAYLAND|XDG_RUNTIME/);
   r = await sh('unshare -U true; touch /usr/x /etc/x; mount -t tmpfs x /mnt; echo done');
@@ -115,4 +117,19 @@ test('sandbox isolation, limits, jobs and files', { skip: !usable && 'needs bwra
   await m.remove(id);
   assert.equal(m.has(id), false);
   assert.throws(() => m.dir('../x'), /bad sandbox id/);
+});
+
+test('recover() stops leftovers of its own instance only', { skip: !usable && 'needs bwrap, socat and a systemd user session' }, async t => {
+  const make = n => new SandboxManager({ root: path.join(TMP, n), runRoot: path.join(TMP, `${n}-run`), settings: new Settings({ file: path.join(TMP, `${n}.json`), config: normalize({ ownerId: OWNER }) }) });
+  const [a, b] = [make('inst-a'), make('inst-b')];
+  const { id } = a.create({ name: 'mine' });
+  t.after(async () => { await a.remove(id).catch(() => {}); a.close(); b.close(); });
+  await a.start(id);
+  await b.recover();
+  assert.ok(await a._holderPid(id), 'another instance left it alone');
+  const meta = a.meta(id);
+  fs.rmSync(path.join(a.dir(id), 'meta.json')); // deleted while its bot was away
+  await a.recover();
+  assert.equal(await a._holderPid(id), null);
+  a.save(meta);
 });

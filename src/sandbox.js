@@ -173,7 +173,8 @@ class SandboxManager {
 
   _slice(id) { return `agentbot-${id}.slice`; }
   _unitArgs(id, unit, ...extra) {
-    return ['--user', '--quiet', '--collect', `--unit=${unit}`, `--description=agentbot sandbox ${id}`, `--slice=${this._slice(id)}`,
+    // Without --expand-environment=no systemd replaces ${x} in commands itself.
+    return ['--user', '--quiet', '--collect', '--expand-environment=no', `--unit=${unit}`, `--description=agentbot sandbox ${id}`, `--slice=${this._slice(id)}`,
       '-p', 'NoNewPrivileges=yes', '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=3', '-p', 'LimitFSIZE=2G', '-p', 'LimitCORE=0', ...extra];
   }
 
@@ -527,7 +528,12 @@ class SandboxManager {
   async recover() {
     const r = await systemctl('list-units', '--plain', '--no-legend', '--full', 'agentbot-*-net.service');
     for (const [, id] of r.stdout.matchAll(/agentbot-(\w+)-net\.service/g)) {
-      if (!this.has(id)) { await systemctl('stop', this._slice(id)); continue; }
+      if (!this.has(id)) {
+        // Left over from a sandbox of ours, or one of another instance (tests, a second bot)?
+        const { stdout } = await systemctl('show', '-p', 'ExecStart', `agentbot-${id}-net.service`);
+        if (stdout.includes(`${this.runDir(id)}/`)) await systemctl('stop', this._slice(id));
+        continue;
+      }
       try {
         await this.start(id);
         for (const j of await this.jobs(id)) if (j.active && j.innerPort) await this.publish(id, j.innerPort, j.name);

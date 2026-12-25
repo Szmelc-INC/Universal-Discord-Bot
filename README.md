@@ -4,8 +4,8 @@ A Discord-based harness for Claude agents. Send the bot a direct message and an 
 shows live progress, asks with buttons and answers with a card. Reply to continue.
 
 It runs two bots in one process: **Opus** (Claude Opus 5.6) and **Szmelc Agents** (free web AIs through
-[WRAPI](https://github.com/Szmelc-INC/WrAPI)). Both obey exactly one
-person. It started as a lean fork of [Universal-Discord-Bot](https://github.com/Szmelc-INC/Universal-Discord-Bot) and
+[WRAPI](https://github.com/Szmelc-INC/WrAPI)). One person owns both. Others are guests of
+Szmelc Agents, as far as the owner lets them; see [Who may do what](#who-may-do-what). It started as a lean fork of [Universal-Discord-Bot](https://github.com/Szmelc-INC/Universal-Discord-Bot) and
 lives on that repository's `agent` branch (Node >= 22.12, discord.js 14, Claude Agent SDK).
 
 ## Using it from Discord
@@ -22,6 +22,8 @@ lives on that repository's `agent` branch (Node >= 22.12, discord.js 14, Claude 
 |---|---|
 | `/help` | Guide with topics |
 | `/new`, `/sessions`, `/stop` | Start with chosen model, effort, host directory or sandbox; browse and manage, stop everything |
+| `/ask`, `/crew` | One question for one AI, or for several working together |
+| `/tldr`, `/translate`, `/remind` | Summary of the channel, translation, reminders; right-click a message → Apps: explain, translate, fact-check, run its code |
 | `/run` | Execute bash, python, node, go or C in a sandbox right away, no agent involved |
 | `/sandbox` | Files, background jobs, network log and mode, delete |
 | `/config` | Every setting, per bot or for all bots |
@@ -32,6 +34,39 @@ lives on that repository's `agent` branch (Node >= 22.12, discord.js 14, Claude 
 handoff (the last turns, shortened, and a file list). The full text of any earlier turn is one `history` tool call away.
 A long session therefore costs a few thousand tokens per reply instead of caching the whole transcript again.
 `resume` replays the transcript; `auto` does so only within `resumeWindowMin` of the last run.
+
+## Who may do what
+
+| Group | Who | Opus | Szmelc Agents |
+|---|---|---|---|
+| owner | the one id in `config.json` | everything | everything |
+| `szmelc` | the team, added by the owner | nothing | chat, DM, files, own sandbox with network, `/run`, jobs, model choice, crews, text tools |
+| `everyone` | everybody else | nothing (silence) | short chat by mention, `/ask`, `/docs`; read-only sandbox without network, few runs |
+
+Defaults are in `src/caps.js`; everything can be changed per user, group, server, channel and bot, for a while or for good.
+From Discord: `/access` (panel), or right-click a person → Apps → "Szmelc: uprawnienia". From the host:
+
+```sh
+agentbot access group szmelc add 223456789012345678        # into the team
+agentbot access ban 323456789012345678 --for 7d            # blacklist; --on guild:ID for one server
+agentbot access off tools --on guild:423456789012345678    # a feature off on one server (or channel:ID); `on` undoes it
+agentbot access allow run 323456789012345678               # one feature for one person
+agentbot access limit group:everyone runsPerDay 30
+agentbot access who 323456789012345678                     # what they may do, and which rule says so
+agentbot access panic on                                   # all guests out, now
+agentbot access log
+```
+
+The state is one readable file, `~/.local/state/agentbot/access.json`; edits are picked up at once, broken ones are refused.
+Rules, precedence and interfaces: [ACCESS.md](ACCESS.md).
+
+**Who said what.** Every turn starts with a header the bot writes: author (id, name, group), server and channel or DM, how it
+came through Discord, and how much weight it has. Quoted messages and channel background carry their authors and count as
+data. `channelContext` sets how many earlier channel messages come along (Opus 8, Szmelc Agents 0, because those go to other
+companies' sites).
+
+**Claude for guests** is off (`models.claude`) and has to be granted by name: it runs on the owner's personal Claude login and
+limits. Check Anthropic's terms before you share it.
 
 ## Models
 
@@ -60,6 +95,9 @@ By default a session gets an empty sandbox. `/new path:~/Projects-5/x`, a first 
 - allowed are your own directories below `sandbox.hostRoots` (config.json), except the home directory itself, hidden
   directories and anything holding the bot's own files;
 - a directory has one sandbox, shared by its sessions. Deleting that sandbox keeps the directory.
+
+People other than the owner never get such a sandbox: their code runs in guest boxes (rootless podman with gVisor, see
+[ACCESS.md](ACCESS.md) section 4). They need `agentbot guest setup` once; without it guests cannot run anything.
 
 ## Setup
 
@@ -193,7 +231,7 @@ systemctl --user daemon-reload && systemctl --user enable --now agentbot.service
 
 ## Security model
 
-- **One owner.** `config.json` refuses a second user. Messages, commands, clicks and forms from anyone else are dropped
+- **One owner.** `config.json` refuses a second one. Everybody else is a guest and passes `src/access.js` first: messages, commands, clicks and forms without permission are dropped
   before any module sees them. Commands exist only on allowlisted servers and in the bot's DMs.
 - **The agent cannot touch the host.** `claude` itself runs on the host because it needs the login, so it gets no
   built-in Bash, Read, Write or Edit. Its command and file tools execute inside the sandbox. User settings, hooks,
@@ -205,11 +243,14 @@ systemctl --user daemon-reload && systemctl --user enable --now agentbot.service
   link-local) after resolving, and in `ask` mode sends a card for unknown domains. No DNS query is made for a name that
   was not allowed. Allowed domains such as github.com could still receive data from the sandbox.
 - **WRAPI runs** on the host in the sandbox's slice and confines itself: files through `os.Root`, commands in bubblewrap
-  without network, secrets masked, `.git` read-only.
+  without network, secrets masked, `.git` read-only. For guests its commands and document converters run in their box.
+- **Guest boxes.** Rootless podman with gVisor: a guest's code talks to a kernel of its own, sees an image instead of `/usr`, has
+  no network device and hard limits, alone and all together. No box, no run: there is no weaker fallback. `npm run smoke`
+  tries the whole way with real web AIs and boxes.
 - **Files.** The bot never opens a path inside a working directory itself, so planted symlinks lead nowhere.
 - **Host-only settings.** Owner, allowlists, tokens, mounts and host roots cannot be changed from Discord.
 - **Tokens** live in `.env` (0600) or the keyring and in this process' memory; child processes do not inherit them.
-- **Not covered.** Sandboxes share the kernel with the host; a kernel exploit is out of scope. There is no disk quota:
+- **Not covered.** The owner's sandboxes share the kernel with the host; a kernel exploit is out of scope. There is no disk quota:
   everything stops when less than 1.5 GiB is free.
 - **SZTAB bridge.** Runs `sz` via `execFile` with a fixed argv; secrets are refused.
 - **Local control.** The socket directory is 0700, the socket 0600.

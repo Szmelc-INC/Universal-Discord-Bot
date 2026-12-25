@@ -53,10 +53,10 @@ function mounts(list) {
 function normalize(raw) {
   if (!raw || typeof raw !== 'object') throw new Error('config must be a JSON object');
   if (typeof raw.ownerId !== 'string' || !SNOWFLAKE.test(raw.ownerId)) throw new Error('config.ownerId must be a user id');
-  // Single-owner by design: the bots drive an agent, so a second user on the
-  // list is a configuration mistake, not a feature.
+  // Single-owner by design: a second user on the list is a configuration
+  // mistake. Guests and what they may do live in <state>/access.json.
   const extra = ids(raw.allowedUsers, 'allowedUsers').filter(id => id !== raw.ownerId);
-  if (extra.length) throw new Error('config.allowedUsers may only contain ownerId: the bots obey exactly one person');
+  if (extra.length) throw new Error('config.allowedUsers may only contain ownerId: the bots obey exactly one person (others: /access)');
   return Object.freeze({
     ownerId: raw.ownerId,
     allowedUsers: [raw.ownerId],

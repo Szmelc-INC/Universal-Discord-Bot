@@ -7,11 +7,12 @@ const fs = require('node:fs');
 const { writeJson } = require('./store');
 
 const TOOL = ['allow', 'ask', 'deny'];
+const MODEL = /^(wrapi:(chain\/)?[a-z0-9][a-z0-9:-]{0,40}|[a-z0-9][a-z0-9.\-[\]]{1,63})$/;
 const def = (group, type, value, en, pl, extra = {}) => ({ group, type, def: value, en, pl, ...extra });
 
 const SCHEMA = {
   // agent
-  model: def('agent', 'text', 'opus', 'Claude model or WRAPI site', 'Model Claude albo strona WRAPI', { pattern: /^(wrapi:(chain\/)?[a-z0-9][a-z0-9:-]{0,40}|[a-z0-9][a-z0-9.\-[\]]{1,63})$/ }),
+  model: def('agent', 'text', 'opus', 'Claude model or WRAPI site', 'Model Claude albo strona WRAPI', { pattern: MODEL }),
   effort: def('agent', 'enum', 'medium', 'Reasoning effort', 'Wysiłek rozumowania', { choices: ['low', 'medium', 'high', 'xhigh', 'max'] }),
   continueMode: def('agent', 'enum', 'clear', 'Reply: clear = fresh context + short handoff, resume = full transcript, auto = resume only while the cache is warm',
     'Reply: clear = czysty kontekst + krótki handoff, resume = pełna historia, auto = resume tylko gdy cache ciepły', { choices: ['clear', 'auto', 'resume'] }),
@@ -24,6 +25,18 @@ const SCHEMA = {
   hostPath: def('agent', 'text', '', 'Host directory new sessions work in (empty: a sandbox of their own)', 'Katalog na hoście, w którym pracują nowe sesje (puste: własny sandbox)', { max: 500 }),
   hostAccess: def('agent', 'enum', 'read-write', 'Access to that host directory', 'Dostęp do tego katalogu na hoście', { choices: ['read-write', 'read-only'] }),
   persona: def('agent', 'text', '', 'Extra system prompt for this bot', 'Dodatkowy system prompt dla tego bota', { long: true, max: 4000 }),
+  channelContext: def('agent', 'int', 0, 'Earlier channel messages passed along with a message on a server (guests: only with channel.read)',
+    'Ile wcześniejszych wiadomości kanału dołączać do wiadomości na serwerze (goście: tylko z channel.read)', { min: 0, max: 20 }),
+  // guests
+  guestModel: def('guests', 'text', 'wrapi:auto', 'Model for guests who may not choose one', 'Model dla gości, którzy nie mogą wybierać', { pattern: MODEL }),
+  guestPersona: def('guests', 'text', '', 'Extra system prompt for runs of guests (they can make the bot repeat it)', 'Dodatkowy system prompt dla gości (mogą go z bota wyciągnąć)', { long: true, max: 4000 }),
+  guestNetAllow: def('guests', 'list', [
+    'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org',
+    'crates.io', '*.crates.io', 'proxy.golang.org', 'sum.golang.org', 'nodejs.org',
+  ], 'Domains guests with network may reach (own list; the owner\'s netAllow never applies to guests)',
+  'Domeny dostępne gościom z siecią (osobna lista; netAllow właściciela nigdy nie dotyczy gości)', { pattern: /^(\*\.)?([a-z0-9-]+\.)+[a-z0-9-]{2,}$/, long: true }),
+  guestConcurrent: def('guests', 'int', 2, 'Runs of guests at the same time, besides the owner\'s', 'Ile przebiegów gości naraz, poza przebiegami właściciela', { min: 1, max: 6, global: true }),
+  guestRunsPerHour: def('guests', 'int', 60, 'Runs per hour, all guests together (0 = none)', 'Przebiegi na godzinę, wszyscy goście łącznie (0 = wcale)', { min: 0, max: 1000, global: true }),
   // tools
   toolExec: def('tools', 'enum', 'allow', 'Run commands inside the sandbox', 'Komendy wewnątrz sandboxa', { choices: TOOL }),
   toolWebSearch: def('tools', 'enum', 'allow', 'WebSearch tool', 'Narzędzie WebSearch', { choices: TOOL }),
@@ -52,7 +65,7 @@ const SCHEMA = {
   mutedColor: def('ui', 'text', '#c0c0c0', 'Finished / secondary color', 'Kolor drugorzędny', { pattern: /^#[0-9a-f]{6}$/i }),
 };
 
-const GROUPS = ['agent', 'tools', 'sandbox', 'ui'];
+const GROUPS = ['agent', 'guests', 'tools', 'sandbox', 'ui'];
 
 function coerce(key, value) {
   const s = SCHEMA[key];
