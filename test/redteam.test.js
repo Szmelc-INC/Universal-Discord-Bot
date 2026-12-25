@@ -263,6 +263,39 @@ test('check and who tell the real reason: without chat nothing works, threads fa
   assert.equal((await ask({ action: 'check', id: ANNA, cap: 'run', bot: 'agents', where: `channel:${THREAD}` }))[0].allow, false);
 });
 
+test('jobs and network end when the right to them is withdrawn, not only with chat', async () => {
+  const { app, session } = await start();
+  const s = await session(MATE);
+  const profile = () => app.sandboxes.meta(s.sandboxId).profile;
+  assert.deepEqual([profile().jobs, profile().net, profile().write], [true, true, true]);
+  const calls = () => app.sandboxes.calls.filter(c => c[0] === 'configure').length;
+  const n = calls();
+  await app.harness.enforce();
+  assert.equal(calls(), n, 'nothing is touched while the rights hold');
+  app.access.setGroup(MATE, null, 'test'); // still has chat
+  await until(() => !profile().jobs);
+  assert.deepEqual([profile().jobs, profile().net, profile().write], [false, false, false]);
+});
+
+test('in a shared session the box keeps the rights of the one who works in it, and only as long', async () => {
+  let open;
+  const gate = new Promise(r => { open = r; });
+  let hold = false;
+  const { app, session, as, surface } = await start(async () => { if (hold) await gate; return { ok: true, text: 'x' }; });
+  const s = await session(ANNA);
+  app.harness.share(app.cli('agents'), s.id, true);
+  hold = true;
+  const run = await app.harness.submit({ actor: as(MATE), surface: surface('agents'), sessionId: s.id, prompt: 'join' });
+  const profile = () => app.sandboxes.meta(s.sandboxId).profile;
+  await until(() => profile().jobs);
+  await app.harness.enforce();
+  assert.equal(profile().jobs, true);
+  open();
+  await run.done;
+  await app.harness.enforce();
+  assert.deepEqual([profile().jobs, profile().net], [false, false], 'a stranger does not keep them');
+});
+
 test('commands show up for people who were given them by a rule', async () => {
   const { app } = await start();
   const opus = app.bot('opus');

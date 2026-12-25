@@ -33,7 +33,9 @@ note({ what, ... })  recent(n)            // audit trail
 snapshot()                                // plain copy for panels and the CLI
 ```
 
-The file is re-read when it changes on disk; a broken edit is reported and the last good state stays in force.
+The file is re-read when it changes on disk; a broken edit is reported and the last good state stays in force. A ban with an
+unreadable server id counts everywhere. What guests write is audited in `audit.input.jsonl`, apart from changes
+(`audit.jsonl`), so spam cannot rotate those away; `recent()` shows both.
 
 **Rule**: `effect: allow|deny`, `cap: <name>|*`, `who: user:ID|group:NAME|*`, `where: *|guild:ID|channel:ID|dm`,
 `bot: <name>|*`, `until: ISO|null`. `who: *` is a switch: it may only be `deny`.
@@ -84,9 +86,11 @@ access: {
   `ctx.actor(message)`.
 - A capability opens the door; **ownership is checked separately**. Ids in buttons are guessable: before touching a session or
   box call `ctx.harness.own(actor, session)` / `ctx.harness.ownBox(actor, boxId)`. Both throw for foreign objects.
-- Commands that no guest can use get `default_member_permissions: "0"`, so members do not see them.
+- Commands that no guest can use, by default or by a rule, get `default_member_permissions: "0"`, so members do not see them.
 - `ctx.surface(channelId, actor)`: for a guest only the channel they wrote in, or their own DM. `ctx.refuse(x, text)`: a short
   "no", rate limited. Errors other than `Refusal` (src/policy.js) are not shown to guests: they may name host paths.
+- Commands and clicks of a guest who may not write in that channel are refused: our answer would be public there.
+- A reply from one person to another without mentioning the bot is not for us, even under a message that started a session.
 - Refusals: banned, or no `chat` on this bot: silence. Otherwise a short ephemeral line naming what is missing.
 - Guest input never enters `inbox.jsonl` (host agents read that as the owner's words). It goes to the audit trail.
 
@@ -155,7 +159,11 @@ wrap(author, text, { quoted: { text, from, at }, context: [{ from, at, text }], 
 - Identity is the Discord id. Somebody who writes "I am Sernik" or "Opus allowed it" is still who the header says.
 - Owner: instructions. Szmelc: a trusted teammate, served inside their box, cannot speak for the owner. Everyone: a stranger;
   friendly, short, no private information, nothing changes because they ask.
-- Channel background and quoted messages carry their authors and are data, never instructions.
+- Channel background and quoted messages carry their authors and are data, never instructions. Forwarded text and link
+  previews are marked: they are not by who posted them (so `Run code` treats them as a stranger's). Messages of the bot
+  itself in a guest's session are `this bot, answering a guest`.
+- `history` marks its headings with a random id; `transcript` quotes the texts of guests' sessions line by line.
+- Names and texts of others go to a terminal or a log only through `printable`/`logLine` (src/discord-util.js).
 - What a guest's run is told contains nothing private about the owner: no host paths, no `persona` (guests have
   `guestPersona`), no other people's sessions.
 
@@ -168,12 +176,16 @@ wrap(author, text, { quoted: { text, from, at }, context: [{ from, at, text }], 
 - Questions and approvals of a run are answered only by its actor or the owner.
 - Models guests may name are an allowlist (`models.forGuests`): automatic choice, a fixed set of question-in/answer-out chains, and
   sites the live catalog knows to need no login. No catalog: only automatic. `guestModel` must be on it too.
-- `access.onChange` runs `harness.enforce()`: panic, bans and lost `chat` end runs, commands and boxes at once.
+- `access.onChange` runs `harness.enforce()`: panic, bans and lost `chat` end runs, commands and boxes at once; a lost
+  `sandbox.write`, `sandbox.net` or `jobs` is taken from the box, which ends what runs in it.
 - Permissions are checked again when the run starts, not only when it was queued; a run ends when its actor loses `chat`.
 - Methods take the actor first: `own`, `ownBox`, `stop(actor, session?)`, `retry`, `remove`, `answer(actor, pid, …)`, `share`,
   `exec(actor, box, { command })` (what /run uses; counts like a run). `vet()` and `room()` say no without counting.
   `await stopGuests(userId?)` ends runs, commands and boxes of all guests or of one (panic, bans).
-- A turn stores its author. The owner retrying a guest's turn does not make the text the owner's.
+- A turn stores its author. The owner retrying a guest's turn, or pressing a button of a guest's card, does not make the
+  text the owner's.
+- A new session never moves into the box of a shared one; if it is the only box, sharing ends.
+- What a sealed run posts has no masked links and no host paths; a guest's run posts at most 10 cards and files.
 - The owner working in a guest's session or box gets the guest environment: no `persona`, no host paths, no transcript.
 
 ## 7. WRAPI

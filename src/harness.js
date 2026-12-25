@@ -176,7 +176,7 @@ class Harness {
   // The same person as they stand now. Rights may have changed since the click.
   _fresh({ id, name, display, bot, via, place }) { return this.access.actor({ userId: id, name, display, bot, via, ...place }); }
 
-  _still({ id, bot, place: { guildId, channelId, parentId } }) { return this.access.decide({ userId: id, bot, guildId, channelId, parentId }, 'chat').allow === true; }
+  _still({ id, bot, place: { guildId, channelId, parentId } }, cap = 'chat') { return this.access.decide({ userId: id, bot, guildId, channelId, parentId }, cap).allow === true; }
 
   // ---- entry points -------------------------------------------------------
 
@@ -401,8 +401,16 @@ class Harness {
     for (const s of this.sessions.list({ limit: Infinity, filter: x => this.isGuest(x) })) for (const t of s.turns) add(t.from);
     for (const a of this.seen.values()) add(a);
     const holders = new Map(this.sandboxes.list().filter(b => b.owner && b.running).map(b => [b.owner, b.bot]));
-    const lost = [...holders].filter(([id, bot]) => !(known.get(id) || [{ id, bot, place: { guildId: this.homeGuild } }]).some(a => this._still(a))).map(([id]) => id);
+    const places = (id, bot) => known.get(id) || [{ id, bot, place: { guildId: this.homeGuild } }];
+    const lost = [...holders].filter(([id, bot]) => !places(id, bot).some(a => this._still(a))).map(([id]) => id);
     await Promise.all(lost.map(id => this.stopGuests(id)));
+    // Jobs, network and writing end with their own right too. Whoever works in the box right now counts as well.
+    for (const b of this.sandboxes.list()) {
+      if (!b.owner || !b.running || lost.includes(b.owner)) continue;
+      const who = [...places(b.owner, b.bot), ...[...this.running.values()].filter(x => x.s.sandboxId === b.id).map(x => x.actor)];
+      const kept = Object.fromEntries(Object.entries({ write: 'sandbox.write', net: 'sandbox.net', jobs: 'jobs' }).map(([k, cap]) => [k, b.profile[k] && who.some(a => this._still(a, cap))]));
+      if (Object.keys(kept).some(k => kept[k] !== b.profile[k])) await Promise.resolve(this.sandboxes.configure(b.id, { ...b.profile, ...kept })).catch(e => this.log(`[harness] ${b.id}: ${e.message}`));
+    }
     return lost;
   }
 
