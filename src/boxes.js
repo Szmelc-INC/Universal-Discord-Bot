@@ -8,15 +8,14 @@ const { SandboxManager } = require('./sandbox');
 const { GuestBoxes, ID } = require('./guestbox');
 const paths = require('./paths');
 
-const MAX_RAW = 8 << 20; // output of guest-exec: converted documents are longer than what a model reads
 const HOST_ID = /^b[2-9a-hjkmnp-z]{5}$/;
 
 class Boxes {
   // Options of SandboxManager. Guests live in <root>/_guests unless guestRoot is
   // given; socketPath is the control socket guest-exec talks to.
-  constructor({ guestRoot, socketPath, runscRoot, lookup, connect, ...o }) {
+  constructor({ guestRoot, socketPath, share, writtenMb, lookup, connect, ...o }) {
     this.hosts = new SandboxManager(o);
-    this.guests = new GuestBoxes({ root: guestRoot || path.join(o.root, '_guests'), runRoot: path.join(o.runRoot, 'g'), settings: o.settings, log: o.log, socketPath, runscRoot, lookup, connect });
+    this.guests = new GuestBoxes({ root: guestRoot || path.join(o.root, '_guests'), runRoot: path.join(o.runRoot, 'g'), settings: o.settings, log: o.log, socketPath, share, writtenMb, lookup, connect });
     this.log = o.log || (() => {});
     this.spool = path.join(path.dirname(socketPath || paths.socketPath()), 'stdin'); // see bin/guest-exec
     this.live = { get: id => this._kind(id)?.live.get(id), has: id => !!this._kind(id)?.live.has(id) };
@@ -77,18 +76,7 @@ class Boxes {
   // Server side of bin/guest-exec. args.stdin: name of a file in the spool.
   async guestExec({ id, argv, stdin }, { signal } = {}) {
     if (!this.isGuest(id)) throw new Error(`${id} is not a guest box`);
-    if (!Array.isArray(argv) || !argv.length || !argv.every(a => typeof a === 'string')) throw new Error('argv: a list of strings');
-    let stdinFd;
-    if (stdin) {
-      if (!/^[0-9a-f]{32}$/.test(stdin)) throw new Error('bad stdin file');
-      const file = path.join(this.spool, stdin);
-      stdinFd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-      fs.unlinkSync(file);
-    }
-    try {
-      const r = await this.guests.exec(id, { argv, stdinFd, signal, raw: true, maxOutput: MAX_RAW });
-      return { ...r, output: r.output.toString('base64') };
-    } finally { if (stdinFd !== undefined) fs.closeSync(stdinFd); }
+    return this.guests.execRequest({ id, argv, stdin }, { signal, spool: this.spool });
   }
   guestStatus() { return this.guests.status(); }
 }

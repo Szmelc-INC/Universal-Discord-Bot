@@ -24,7 +24,13 @@ const MB = 1 << 20;
 const MAX_ATTACHMENT = 25 * MB;
 const HOUR = 3600e3;
 const WAITING_EACH = 3; // runs a guest may have in line besides the running ones
-const WAITING_ALL = 20; // the same for all guests together
+const WAITING_ALL = 20; // the same for a whole pool
+// The team and all others are counted apart, so that strangers cannot use up what the team has.
+const POOLS = {
+  team: { places: 'teamConcurrent', hourly: 'teamRunsPerHour', en: 'The team has used up this hour. Try again later.', pl: 'Ekipa wykorzystała tę godzinę. Spróbuj później.' },
+  guest: { places: 'guestConcurrent', hourly: 'guestRunsPerHour', en: 'All guests together have used up this hour. Try again later.', pl: 'Goście łącznie wykorzystali tę godzinę. Spróbuj później.' },
+};
+const poolOf = actor => (actor.rank >= GROUPS.szmelc.rank ? 'team' : 'guest');
 const POSTS = 10; // cards and files one run of a guest may post besides its answer
 const LEGACY = { id: 'owner', name: 'owner', group: 'owner', owner: true }; // author of turns from before guests
 const fromOf = t => t.from || LEGACY;
@@ -74,7 +80,7 @@ class Harness {
     this.pending = new Map(); // pid -> waiting question/approval
     this.tickets = new Set(); // guests' runs from admission to the end: { id, actor, ctl, direct }
     this.seen = new Map();    // guest -> actor of their last run
-    this.guestStarts = [];    // when guests' runs of the last hour were admitted
+    this.starts = { team: [], guest: [] }; // when the runs of the last hour were admitted
     this.surfaceFor = async () => { throw new Error('no Discord connection'); }; // (bot, channelId|null) => surface
     sandboxes.onAsk = (meta, host) => this._askNetwork(meta, host);
   }
@@ -209,12 +215,15 @@ class Harness {
     const no = (en, pl) => this._no(actor.bot, en, pl);
     const { limits } = actor;
     const mine = [...this.tickets].filter(t => t.id === actor.id).length;
-    const places = this.settings.get('guestConcurrent');
-    if (direct ? mine >= limits.concurrent || this._guestsRunning() >= places : mine >= limits.concurrent + WAITING_EACH || this.tickets.size >= places + WAITING_ALL) {
+    const name = poolOf(actor);
+    const pool = POOLS[name];
+    const places = this.settings.get(pool.places);
+    const waiting = [...this.tickets].filter(t => poolOf(t.actor) === name).length;
+    if (direct ? mine >= limits.concurrent || this._guestsRunning(name) >= places : mine >= limits.concurrent + WAITING_EACH || waiting >= places + WAITING_ALL) {
       no('Too many runs at once. Wait for one to finish.', 'Za dużo przebiegów naraz. Poczekaj, aż któryś się skończy.');
     }
-    this.guestStarts = this.guestStarts.filter(t => t > Date.now() - HOUR);
-    if (this.guestStarts.length >= this.settings.get('guestRunsPerHour')) no('All guests together have used up this hour. Try again later.', 'Goście łącznie wykorzystali tę godzinę. Spróbuj później.');
+    this.starts[name] = this.starts[name].filter(t => t > Date.now() - HOUR);
+    if (this.starts[name].length >= this.settings.get(pool.hourly)) no(pool.en, pool.pl);
     const used = this.access.usage?.(actor.id) || {};
     if (['runsPerHour', 'runsPerDay'].some(k => used[k] >= limits[k])) no('Your runs are used up. /me shows your limits.', 'Twoje przebiegi się skończyły. /me pokazuje limity.');
   }
@@ -225,16 +234,17 @@ class Harness {
     this.room(actor, direct);
     const r = this.access.take(actor);
     if (r?.ok !== true) this._no(actor.bot, 'Your runs are used up. /me shows your limits.', 'Twoje przebiegi się skończyły. /me pokazuje limity.');
-    this.guestStarts.push(Date.now());
+    this.starts[poolOf(actor)].push(Date.now());
     this.seen.set(actor.id, actor);
     const ticket = { id: actor.id, actor, direct, ctl: new AbortController() };
     this.tickets.add(ticket);
     return ticket;
   }
 
-  _guestsRunning(id) {
-    const mine = x => !id || x === id;
-    return [...this.running.values()].filter(r => r.guest && mine(r.actor.id)).length + [...this.tickets].filter(t => t.direct && mine(t.id)).length;
+  // Of a pool, or of one person.
+  _guestsRunning(who) {
+    const mine = a => (Object.hasOwn(POOLS, who) ? poolOf(a) === who : a.id === who);
+    return [...this.running.values()].filter(r => r.guest && mine(r.actor)).length + [...this.tickets].filter(t => t.direct && mine(t.actor)).length;
   }
 
   // Starts a session, or a new turn when sessionId is given. Resolves as soon
@@ -453,16 +463,17 @@ class Harness {
 
   // ---- running --------------------------------------------------------------
 
-  // The owner's runs and those of guests have separate places: neither can take the other's.
-  _next(guest) {
-    if (guest ? this._guestsRunning() >= this.settings.get('guestConcurrent') : [...this.running.values()].filter(r => !r.guest).length >= this.settings.get('maxConcurrent')) return null;
-    const i = this.queue.findIndex(r => r.guest === guest && !this.running.has(r.s.id) && (!guest || this._guestsRunning(r.actor.id) < r.actor.limits.concurrent));
+  // The owner, the team and guests have separate places: nobody can take another's.
+  // pool: a name of POOLS, or null for the owner.
+  _next(pool) {
+    if (pool ? this._guestsRunning(pool) >= this.settings.get(POOLS[pool].places) : [...this.running.values()].filter(r => !r.guest).length >= this.settings.get('maxConcurrent')) return null;
+    const i = this.queue.findIndex(r => (r.guest ? poolOf(r.actor) : null) === pool && !this.running.has(r.s.id) && (!pool || this._guestsRunning(r.actor.id) < r.actor.limits.concurrent));
     return i < 0 ? null : this.queue.splice(i, 1)[0];
   }
 
   _pump() {
     while (!this.closing) {
-      const run = this._next(false) || this._next(true);
+      const run = this._next(null) || this._next('team') || this._next('guest');
       if (!run) return;
       this.running.set(run.s.id, run);
       this._execute(run).catch(e => { this.log(`[harness] ${run.s.id}: ${e.stack}`); return { ok: false, error: e.message, public: e.code === 'EREFUSED', text: '' }; })

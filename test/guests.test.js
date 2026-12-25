@@ -243,7 +243,7 @@ test('errors shown to guests do not name the host', async () => {
   assert.match(log.at(-1).p.content, /Something went wrong/);
 });
 
-test('queues: guests wait for guests, never the owner; quotas and bounds hold', async () => {
+test('queues: owner, team and guests never wait for each other; quotas and bounds hold', async () => {
   const gates = [];
   const { app, as, surface, owner } = await start(run => new Promise(r => { gates.push({ run, open: () => r({ ok: true, text: 'x' }) }); run.signal.addEventListener('abort', () => r({ ok: false, error: 'aborted', text: '' })); }), { maxConcurrent: 1, guestConcurrent: 2 });
   const h = app.harness;
@@ -251,8 +251,8 @@ test('queues: guests wait for guests, never the owner; quotas and bounds hold', 
   const anna = [await go(ANNA), await go(ANNA), await go(ANNA), await go(ANNA)];
   assert.equal(h.running.size, 1, 'one at a time for everyone');
   await assert.rejects(go(ANNA), /Too many runs/, 'a bounded line');
-  await go(MATE); await go(MATE2);
-  assert.equal(h.running.size, 2, 'two places for guests');
+  const team = await go(MATE); await go(MATE2);
+  assert.equal(h.running.size, 3, 'the team has places of its own');
   const mine = await go(OWNER);
   assert.equal(h.running.has(mine.s.id), true, 'the owner starts at once');
   const second = await go(OWNER);
@@ -263,6 +263,7 @@ test('queues: guests wait for guests, never the owner; quotas and bounds hold', 
 
   // stop: one's own only
   assert.equal(h.stop(as(MATE)), 1);
+  await team.done;
   assert.ok(h.running.has(second.s.id) && h.running.has(anna[0].s.id));
   assert.throws(() => h.stop(as(MATE), second.s.id), /not yours/);
   await until(() => [...h.running.values()].some(r => r.actor.id === MATE2));
@@ -274,27 +275,35 @@ test('queues: guests wait for guests, never the owner; quotas and bounds hold', 
 
   // personal quota (4 per hour are gone), then the common one
   await assert.rejects(go(ANNA), /Your runs are used up/);
-  app.settings.set('guestRunsPerHour', 6);
-  await assert.rejects(go(MATE), /All guests together/);
+  app.settings.set('guestRunsPerHour', 4);
+  await assert.rejects(go(BOB), /All guests together/);
+  const mate = await go(MATE);
+  h.stop(as(MATE), mate.s.id);
+  await mate.done;
+  app.settings.set('teamRunsPerHour', 3);
+  await assert.rejects(go(MATE), /The team has used up/);
   h.stop(owner, second.s.id);
   await second.done;
 });
 
 test('rights are checked again when a waiting run starts, and while it runs', async () => {
   const seen = [];
-  const { app, as, surface } = await start(run => new Promise(r => { seen.push({ run, open: () => r({ ok: true, text: 'x' }) }); run.signal.addEventListener('abort', () => r({ ok: false, error: 'aborted', text: '' })); }), { guestConcurrent: 1 });
+  const { app, as, surface } = await start(run => new Promise(r => { seen.push({ run, open: () => r({ ok: true, text: 'x' }) }); run.signal.addEventListener('abort', () => r({ ok: false, error: 'aborted', text: '' })); }), { guestConcurrent: 1, teamConcurrent: 1 });
   const go = who => app.harness.submit({ actor: as(who), surface: surface('agents'), prompt: 'x' });
   app.access.onChange = null; // as when a rule runs out: nobody announces it
   const first = await go(MATE2);
+  const blocker = await go(ANNA);
   const banned = await go(BOB);
   const demoted = await go(MATE);
   app.access.ban(BOB, {}, 'test');
   app.access.setGroup(MATE, null, 'test');
+  seen[1].open();
+  await blocker.done;
   seen[0].open();
   await first.done;
   assert.equal((await banned.done).status, 'failed');
-  await until(() => seen.length === 2);
-  assert.equal(seen[1].run.guest.write, false, 'the box follows the new group');
+  await until(() => seen.length === 3);
+  assert.equal(seen[2].run.guest.write, false, 'the box follows the new group');
   assert.equal(app.sandboxes.meta(demoted.s.sandboxId).profile.memoryMb, 256);
   app.access.panic(true, 'test');
   assert.equal((await demoted.done).status, 'stopped');
@@ -349,7 +358,7 @@ test('models: guests name only what is on their list', async () => {
 });
 
 test('panic, bans and withdrawn rights end runs, commands and boxes, from the panel and the socket', async () => {
-  const { app, as, act, surface, owner } = await start(run => new Promise(r => run.signal.addEventListener('abort', () => r({ ok: false, error: 'aborted', text: '' }))), { guestConcurrent: 4 });
+  const { app, as, act, surface, owner } = await start(run => new Promise(r => run.signal.addEventListener('abort', () => r({ ok: false, error: 'aborted', text: '' }))), { guestConcurrent: 4, teamConcurrent: 4 });
   const h = app.harness;
   h.tickMs = 1e6; // without the check inside a run
   const go = who => h.submit({ actor: as(who), surface: surface('agents'), prompt: 'x' });

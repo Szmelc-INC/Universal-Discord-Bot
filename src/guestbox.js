@@ -1,7 +1,8 @@
 'use strict';
-// Guest boxes: where strangers' code runs. Same methods as SandboxManager, a
-// much thicker wall: rootless podman with gVisor, so the code talks to a kernel
-// written in Go and not to ours.
+// Guest boxes: where the code of other people runs, strangers and team alike. Same
+// methods as SandboxManager, two much thicker walls: gVisor, so the code talks to a
+// kernel written in Go and not to ours, and around it a jail (guest/jail), so that
+// whoever gets through the first finds nothing of the host behind it.
 //
 //   <root>/<id>/work      /work inside (read-only unless profile.write)
 //   <root>/<id>/inbox     /inbox inside, read-only; attachments, written by the bot
@@ -18,9 +19,10 @@
 // One container per command: nothing survives it except files in /work. gVisor's
 // loopback belongs to one container, so while a box has jobs its commands join
 // the jobs' container instead (podman exec); otherwise they could not reach them.
+// Every jail has a podman of its own whose state is in memory: no shared storage.
 //
-// podman runs in units of the user manager, never as our child: the bot has
-// NoNewPrivileges, with which podman cannot map user ids.
+// They start in units of the user manager, never as our child: the bot has
+// NoNewPrivileges, with which nobody can map user ids.
 //
 // Rule as in sandbox.js: the bot itself never opens a path inside work/.
 const crypto = require('node:crypto');
@@ -30,13 +32,15 @@ const path = require('node:path');
 const { spawn, spawnSync, execFile, execFileSync } = require('node:child_process');
 const paths = require('./paths');
 const egress = require('./egress');
+const ipc = require('./ipc');
 const { LIMITS } = require('./caps');
 const { writeJson, newId } = require('./store');
 const { SandboxManager, JOB_RE } = require('./sandbox');
 
 const MB = 1024 ** 2;
 const CEILING = { memoryMb: 4096, cpuPct: 400, tasksMax: 2048 }; // all guests together
-const RUNTIME_MB = 96;    // podman, conmon and the gVisor kernel of one box, on top of memoryMb
+const CPU_WEIGHT = 20;    // of 100: when the machine is busy, guests wait
+const RUNTIME_MB = 128;   // the jail, podman, conmon and the gVisor kernel of one box, on top of memoryMb
 const HOST_PART = { memoryMb: 512, cpuPct: 100, tasksMax: 256 }; // for hostUnit(), next to the containers
 const FILES_PER_MB = 100; // inode limit: diskMb * this, at least MIN_FILES
 const MIN_FILES = 2000;
@@ -48,6 +52,10 @@ const HOST_HOURS = 2;     // hostUnit() at the latest, should its own time limit
 const JOB_HOURS = 6;      // a box with jobs is restarted at the latest after this
 const KEEP_DAYS = 30;
 const CONNECTIONS = 64;   // through the proxy, per box
+const NET_BYTES = 2 * 1024 ** 3; // through the proxy, per box and hour, both directions
+const WRITTEN_MB = 8192;  // written to the disk while a box is busy, deleted or not: an SSD wears out
+const MAX_STDIN = 32 * MB;
+const MAX_RAW = 8 * MB;
 const ID = /^g[2-9a-hjkmnp-z]{5}$/;
 
 const GUEST_DIR = path.join(paths.ROOT, 'guest');
@@ -64,13 +72,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const slice = id => `agentbot-guests-${id}.slice`;
 const inner = id => `agentbot-guests-${id}-c.slice`;
 const unitOf = (id, what) => `agentbot-guests-${id}-${what}`;
-const nameOf = (id, what) => `agentbot-guest-${id}-${what}`;
 
 function pins(dir = GUEST_DIR) {
   const version = /^RUNSC_VERSION=(\S+)$/m.exec(fs.readFileSync(path.join(dir, 'setup.sh'), 'utf8'))[1];
   const h = crypto.createHash('sha256');
-  for (const f of ['Containerfile', 'guest-entry', 'hosts']) h.update(fs.readFileSync(path.join(dir, f)));
-  return { version, image: `localhost/agentbot-guest:${h.digest('hex').slice(0, 12)}` };
+  for (const f of ['Containerfile', 'guest-entry', 'hosts', 'export']) h.update(fs.readFileSync(path.join(dir, f)));
+  return { version, image: h.digest('hex').slice(0, 12) };
 }
 
 // Every field is needed; a missing or odd one is an error, not a default.
@@ -85,35 +92,42 @@ function cleanProfile(p) {
 }
 
 class GuestBoxes {
-  constructor({ root, runRoot, settings, log = () => {}, runscRoot = path.join(os.homedir(), '.local/share/agentbot/runsc'), socketPath, lookup, connect }) {
-    Object.assign(this, { root, runRoot, settings, log, socketPath, net: { lookup, connect } });
+  constructor({ root, runRoot, settings, log = () => {}, share = path.join(os.homedir(), '.local/share/agentbot'), socketPath, writtenMb = WRITTEN_MB, lookup, connect }) {
+    Object.assign(this, { root, runRoot, settings, log, socketPath, writtenMb, net: { lookup, connect } });
     this.live = new Map(); // id -> state, see _state()
     this.pins = pins();
-    this.runsc = path.join(runscRoot, this.pins.version);
-    this.tag = crypto.createHash('sha256').update(path.resolve(root)).digest('hex').slice(0, 12); // which bot's containers
+    this.runsc = path.join(share, 'runsc', this.pins.version);
+    this.rootfs = path.join(share, 'rootfs', this.pins.image);
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     this._writeRuntime();
   }
 
-  // podman reads only this configuration. Two runtimes: host sockets (the egress
-  // proxy) can be reached only by boxes that have network. runsc cannot set up
-  // cgroups without root, our slices do that; --cgroup-manager is podman's word.
+  // What podman reads inside the jail, where this directory is /podman. Two runtimes:
+  // host sockets (the egress proxy) can be reached only by boxes that have network.
+  // runsc cannot set up cgroups without root, our slices do that; --cgroup-manager
+  // is podman's word.
   _writeRuntime() {
-    const dir = path.join(this.root, '_runtime');
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    this.runtime = path.join(this.root, '_runtime');
+    fs.rmSync(this.runtime, { recursive: true, force: true });
+    fs.mkdirSync(this.runtime, { recursive: true, mode: 0o700 });
+    const put = (name, text, mode = 0o600) => fs.writeFileSync(path.join(this.runtime, name), text, { mode });
     for (const [name, uds] of [['guest', 'none'], ['guest-net', 'open']]) {
-      const file = path.join(dir, name);
-      const text = `#!/bin/bash
+      put(name, `#!/bin/bash
 a=()
 while (( $# )); do case $1 in --cgroup-manager) shift 2 ;; --cgroup-manager=*) shift ;; *) a+=("$1"); shift ;; esac; done
-exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-uds=${uds} "\${a[@]}"
-`;
-      fs.writeFileSync(file, text, { mode: 0o700 });
-      fs.chmodSync(file, 0o700);
+exec /runsc/runsc --ignore-cgroups --network=none --host-uds=${uds} "\${a[@]}"
+`, 0o700);
     }
-    this.conf = path.join(dir, 'containers.conf');
+    // How anything starts in the jail: no variables, no groups, no way to gain rights.
+    // The two ids say "user namespace is ready" to podman; the numbers mean nothing here.
+    put('enter', `#!/bin/bash
+exec /usr/bin/env -i PATH=/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/run XDG_DATA_HOME=/run XDG_CONFIG_HOME=/run/config TMPDIR=/tmp LANG=C.UTF-8 \\
+  _CONTAINERS_USERNS_CONFIGURED=done _CONTAINERS_ROOTLESS_UID=1000 _CONTAINERS_ROOTLESS_GID=1000 \\
+  /usr/bin/setpriv --clear-groups --no-new-privs -- "$@"
+`, 0o700);
     // The key without "s" is what podman 6 reads, whatever its manual says.
-    fs.writeFileSync(this.conf, `[engine]\nruntime_supports_nocgroup = ["guest", "guest-net"]\n[engine.runtimes]\n${['guest', 'guest-net'].map(n => `${n} = [${JSON.stringify(path.join(dir, n))}]`).join('\n')}\n`, { mode: 0o600 });
+    put('containers.conf', '[engine]\nruntime_supports_nocgroup = ["guest", "guest-net"]\n[engine.runtimes]\nguest = ["/podman/guest"]\nguest-net = ["/podman/guest-net"]\n');
+    put('storage.conf', '[storage]\ndriver = "vfs"\nrunroot = "/run/podman/run"\ngraphroot = "/run/podman/storage"\n');
   }
 
   // ---- registry -----------------------------------------------------------
@@ -184,17 +198,12 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
 
   // ---- readiness and limits -------------------------------------------------
 
-  // podman for housekeeping, outside the guests' slices so that it always has room.
-  _podman(args, opts) {
-    return run('/usr/bin/systemd-run', ['--user', '--quiet', '--collect', '--pipe', '--wait', '--expand-environment=no', '-E', `CONTAINERS_CONF=${this.conf}`, '--', '/usr/bin/podman', '--log-level=error', ...args], { timeout: 60000, ...opts });
-  }
-
   _ready() {
     return (this.ready ||= (async () => {
       for (const f of ['runsc', 'gvisor-bin/gvisor_sentry']) {
         try { fs.accessSync(path.join(this.runsc, f), fs.constants.X_OK); } catch { throw new Error(`guest boxes are off: gVisor ${this.pins.version} is not installed; ${SETUP}`); }
       }
-      if ((await this._podman(['image', 'exists', this.pins.image])).code !== 0) throw new Error(`guest boxes are off: image ${this.pins.image} is missing; ${SETUP}`);
+      if (!fs.existsSync(path.join(this.rootfs, 'usr/local/bin/guest-entry'))) throw new Error(`guest boxes are off: image ${this.pins.image} is missing; ${SETUP}`);
     })().catch(e => { this.ready = null; throw e; }));
   }
 
@@ -213,7 +222,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
       const ok = () => Object.entries(want).every(([f, v]) => { try { return fs.readFileSync(path.join(dir, f), 'utf8').trim() === v; } catch { return false; } });
       if (ok()) continue;
       await systemctl('start', unit);
-      const r = await systemctl('set-property', '--runtime', unit, `MemoryMax=${l.memoryMb}M`, 'MemorySwapMax=0', `CPUQuota=${l.cpuPct}%`, `TasksMax=${l.tasksMax}`);
+      const r = await systemctl('set-property', '--runtime', unit, `MemoryMax=${l.memoryMb}M`, 'MemorySwapMax=0', `CPUQuota=${l.cpuPct}%`, `TasksMax=${l.tasksMax}`, ...(unit === CEILING_SLICE ? [`CPUWeight=${CPU_WEIGHT}`] : []));
       if (r.code !== 0 || !ok()) throw new Error(`guest boxes are off: cannot set the limits of ${unit} ${r.stderr.trim()}`);
     }
   }
@@ -223,7 +232,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   _state(id) {
     let l = this.live.get(id);
     // pid: "something runs", the name the panels look at. kills: running commands -> their stop function.
-    if (!l) this.live.set(id, l = { active: 0, keep: false, proxy: null, netLog: [], kills: new Set(), watch: null, get pid() { return this.active || this.keep ? 1 : null; } });
+    if (!l) this.live.set(id, l = { active: 0, keep: false, proxy: null, net: null, netLog: [], kills: new Set(), watch: null, get pid() { return this.active || this.keep ? 1 : null; } });
     return l;
   }
 
@@ -246,13 +255,13 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     return { ...p, over: over && `the sandbox is over its limit (${Math.ceil(u.kb / 1024)} of ${p.diskMb} MB, ${u.files} of ${max.files} files): files can only be deleted until there is room` };
   }
 
-  // Watches the disk while anything runs. It lives in podman's user namespace,
-  // where it also sees files the gVisor process holds open after unlink, and it
-  // kills by itself. If it dies, the box stops: no watchdog, no code.
+  // Watches the disk while anything runs. It is the owner of the jails' user
+  // namespaces, so it also sees files the gVisor process holds open after unlink, and
+  // it kills by itself. If it dies, the box stops: no watchdog, no code.
   _watch(id, max, l) {
     if (l.watch) return;
-    const w = l.watch = spawn('/usr/bin/systemd-run', ['--user', '--quiet', '--collect', '--pipe', '--wait', '--expand-environment=no', '-p', `RuntimeMaxSec=${(JOB_HOURS + 2) * 3600}`, '-E', `CONTAINERS_CONF=${this.conf}`, '--',
-      '/usr/bin/podman', 'unshare', '/usr/bin/bash', '-c', this._script(), 'usage', this.work(id), this._cg(id), String(max.kb), String(max.files), String(MIN_FREE / 1024)], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const w = l.watch = spawn('/usr/bin/systemd-run', ['--user', '--quiet', '--collect', '--pipe', '--wait', '--expand-environment=no', '-p', `RuntimeMaxSec=${(JOB_HOURS + 2) * 3600}`, '--',
+      '/usr/bin/bash', '-c', this._script(), 'usage', this.work(id), this._cg(id), String(max.kb), String(max.files), String(MIN_FREE / 1024), String(this.writtenMb * 1024)], { stdio: ['pipe', 'pipe', 'ignore'] });
     let over = false;
     w.stdin.on('error', () => {});
     w.stdout.setEncoding('utf8');
@@ -283,11 +292,19 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
 
   _unitArgs(id, what, parent, ...extra) {
     return ['--user', '--quiet', '--collect', '--expand-environment=no', `--unit=${unitOf(id, what)}`, `--description=agentbot guest box ${id}`, `--slice=${parent}`,
-      '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=3', '-p', 'OOMPolicy=continue', '-p', 'LimitCORE=0', '-p', 'LimitFSIZE=16G', ...(parent === inner(id) ? ['-E', `CONTAINERS_CONF=${this.conf}`] : []), ...extra];
+      '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=3', '-p', 'OOMPolicy=continue', '-p', 'LimitCORE=0', '-p', 'LimitFSIZE=16G', ...extra];
   }
 
-  _runArgs(id, p, what, { stdin = false } = {}) {
+  // argv that runs args as root of the jail of this box, see guest/jail.
+  _jail(id, p, args) {
+    return ['/usr/bin/unshare', '--map-root-user', '--map-auto', '--mount', '--pid', '--net', '--ipc', '--uts', '--cgroup', '--fork', '--kill-child',
+      path.join(GUEST_DIR, 'jail'), this.work(id), p.write ? 'rw' : 'ro', this.inbox(id), p.net ? path.join(this.runDir(id), 'net') : '-', this.runsc, this.rootfs, this.runtime, ...args];
+  }
+
+  _runArgs(id, p, { stdin = false } = {}) {
     const mount = (src, dst, ro) => ['--mount', `type=bind,src=${src},dst=${dst},ro=${ro},nosuid,nodev`];
+    // Inside, 1000 is the guest and owns /work; root and all others are ids that own nothing on the host.
+    const ids = ['0:1:1000', '1000:0:1', '1001:1001:64536'];
     const proxy = 'http://127.0.0.1:3128';
     const env = {
       HOME: p.write ? '/work/.home' : '/tmp/home', USER: 'guest', LOGNAME: 'guest', LANG: 'C.UTF-8', TERM: 'xterm-256color', INBOX: '/inbox', MPLBACKEND: 'Agg', PIP_BREAK_SYSTEM_PACKAGES: '1',
@@ -296,15 +313,14 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
         NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1', NODE_USE_ENV_PROXY: '1',
       }),
     };
-    return ['/usr/bin/podman', '--log-level=error', '--runtime', p.net ? 'guest-net' : 'guest', 'run', '--rm', '--pull=never', '--name', nameOf(id, what),
-      '--label', `agentbot.bot=${this.tag}`, '--label', `agentbot.box=${id}`, ...(stdin ? ['-i'] : []),
-      '--read-only', '--cap-drop=all', '--security-opt=no-new-privileges', '--userns=keep-id:uid=1000,gid=1000', '--user=1000:1000', '--passwd=false',
+    return this._jail(id, p, ['/usr/bin/podman', '--log-level=error', '--runtime', p.net ? 'guest-net' : 'guest', 'run', '--name', 'box', ...(stdin ? ['-i'] : []),
+      '--read-only', '--cap-drop=all', '--security-opt=no-new-privileges', ...ids.flatMap(m => ['--uidmap', m, '--gidmap', m]), '--user=1000:1000', '--passwd=false',
       '--network=none', '--no-hosts', '--hostname=box', '--http-proxy=false', '--sdnotify=ignore', '--log-driver=none', '--no-healthcheck', '--cgroups=disabled',
       '--tmpfs', '/sys/class/dmi:ro,size=4k', '--tmpfs', '/sys/devices/virtual/dmi:ro,size=4k', // the model of the mainboard is nobody's business
       '--memory', `${p.memoryMb}m`, '--cpus', String(Math.ceil(p.cpuPct / 100)), '--shm-size=64m', // what programs inside see; the slice enforces
       '--ulimit', `nproc=${p.tasksMax}`, '--ulimit', `fsize=${p.over ? 0 : p.diskMb * MB}`, '--ulimit', 'nofile=4096', '--ulimit', 'core=0',
-      ...mount(this.work(id), '/work', !p.write), ...mount(this.inbox(id), '/inbox', true), ...(p.net ? mount(path.join(this.runDir(id), 'net'), '/run/egress', true) : []),
-      ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]), '-w', '/work', this.pins.image];
+      ...mount('/box/work', '/work', !p.write), ...mount('/box/inbox', '/inbox', true), ...(p.net ? mount('/box/net', '/run/egress', true) : []),
+      ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]), '-w', '/work', '--rootfs', '/rootfs', '/usr/local/bin/guest-entry']);
   }
 
   // Foreground command: { command } for bash or { argv }. stdin: string or
@@ -323,14 +339,13 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
       const what = `x${newId('x').slice(1)}`;
       const hasStdin = stdin !== undefined || stdinFd !== undefined;
       const inJobs = l.keep;
-      const cmd = inJobs ? this._execArgs(id, what, args, hasStdin) : [...this._runArgs(id, p, what, { stdin: hasStdin }), ...args];
+      const cmd = inJobs ? this._execArgs(l, what, args, hasStdin) : [...this._runArgs(id, p, { stdin: hasStdin }), ...args];
       const oom = this._oom(id);
       const r = await this._collect(id, l, [...this._unitArgs(id, what, inner(id), '-p', `RuntimeMaxSec=${limit + 10}`), '--pipe', '--wait', '--', ...cmd],
         { what, inJobs, limit, stdin, stdinFd, signal, onOutput, maxOutput, raw });
-      if ([125, 126, 127].includes(r.code) && /^Error: /m.test(r.output.toString())) { // podman's words: they name host paths
+      if ([125, 126, 127].includes(r.code) && /^(Error|unshare|mount|starting container): /m.test(r.output.toString())) { // words of the jail or podman
         this.log(`[guest] ${id}: ${r.output.toString().trim().slice(0, 500)}`);
         this.ready = null;
-        await this._podman(['rm', '-f', '-i', '-t', '0', nameOf(id, what)]);
         await this._ready();
         throw new Error('the sandbox did not start (details in the log of the bot)');
       }
@@ -349,14 +364,32 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   // Inside the jobs' container. Every command gets its own pid namespace: when its
   // unshare ends or is killed, everything it started dies, detached or not, and
   // the command can neither see nor hide from that. BOX_RUN marks this unshare.
-  _execArgs(id, what, args, stdin) {
-    return ['/usr/bin/podman', '--log-level=error', 'exec', ...(stdin ? ['-i'] : []), '-e', `BOX_RUN=${what}`, '-w', '/work', nameOf(id, 'keep'),
-      '/usr/bin/unshare', '--user', '--map-current-user', '--pid', '--fork', '--kill-child', '--mount-proc', '--', ...args];
+  _execArgs(l, what, args, stdin) {
+    return this._inJail(l, ['/usr/bin/podman', '--log-level=error', 'exec', ...(stdin ? ['-i'] : []), '-e', `BOX_RUN=${what}`, '-w', '/work', 'box',
+      '/usr/bin/unshare', '--user', '--map-current-user', '--pid', '--fork', '--kill-child', '--mount-proc', '--', ...args]);
   }
 
-  async _killInside(id, what) {
+  // argv that joins the jail of the jobs' container.
+  _inJail(l, args) {
+    return ['/usr/bin/nsenter', '-t', String(l.jail), '--user', '--mount', '--pid', '--net', '--ipc', '--uts', '--cgroup', '-S', '0', '-G', '0', '--root', '--wd=/', '--', '/podman/enter', ...args];
+  }
+
+  // First process of the keeper's jail: the child of its unshare, alone in a pid
+  // namespace. Checked, because joining the wrong process would mean no jail.
+  async _jailPid(id) {
+    const main = (await systemctl('show', '-p', 'MainPID', '--value', `${unitOf(id, 'keep')}.service`)).stdout.trim();
+    try {
+      const pid = fs.readFileSync(`/proc/${main}/task/${main}/children`, 'utf8').trim();
+      const own = ['user', 'pid', 'mnt', 'net'].every(n => fs.readlinkSync(`/proc/${pid}/ns/${n}`) !== fs.readlinkSync(`/proc/self/ns/${n}`));
+      if (/^\d+$/.test(pid) && own && fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8').includes(`/${inner(id)}/`)) return pid;
+    } catch { /* not there yet */ }
+    return null;
+  }
+
+  async _killInside(l, what) {
     const script = 'for p in /proc/[0-9]*; do [[ $(cat "$p/comm") == unshare ]] && grep -qzx "BOX_RUN=$1" "$p/environ" && kill -9 "${p#/proc/}"; done 2>/dev/null; true';
-    await this._podman(['exec', nameOf(id, 'keep'), '/bin/bash', '-c', script, 'kill', what], { timeout: 10000 });
+    const [file, ...args] = this._inJail(l, ['/usr/bin/podman', 'exec', 'box', '/bin/bash', '-c', script, 'kill', what]);
+    await run(file, args, { timeout: 10000 });
   }
 
   _collect(id, l, args, { what, inJobs, limit, stdin, stdinFd, signal, onOutput, maxOutput, raw }) {
@@ -386,7 +419,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
         if (why === 'timedOut' || why === 'aborted') state[why] = true; else state.reason ||= why;
         if (killing) return;
         killing = true;
-        if (inJobs && l.keep) await this._killInside(id, what);
+        if (inJobs && l.keep) await this._killInside(l, what);
         // Again and again: the unit may not even exist yet.
         while (open) { await systemctl('kill', '-s', 'KILL', `${unitOf(id, what)}.service`); await sleep(200); }
       };
@@ -398,8 +431,6 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
       child.once('error', e => { done(); reject(e); });
       child.once('close', async code => {
         done();
-        // Killed from outside (also by the watchdog or for memory): podman had no chance to clean up.
-        if (!inJobs && (killing || code > 127)) await this._podman(['rm', '-f', '-i', '-t', '0', nameOf(id, what)]);
         await new Promise(r => setImmediate(r)); // let the watchdog's last word arrive
         const parts = dropped && !raw ? [...head, Buffer.from(`\n[... ${dropped} bytes dropped ...]\n`), ...tail] : [...head, ...tail];
         resolve({ code: code ?? 137, output: Buffer.concat(parts), truncated: dropped > 0, ms: Date.now() - t0, ...state });
@@ -424,10 +455,57 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     }
   }
 
-  _host(id, l, argv, { stdin, onLine, signal }) {
+  // It is ours, but it reads what guests wrote and does what a web AI says. So it
+  // sees /usr, itself, this box and a socket that can only run commands in this box.
+  _hostArgs(id, argv) {
+    const ro = f => ['--ro-bind', f, f];
+    const code = ['bin/guest-exec', 'src/ipc.js', 'src/paths.js'].flatMap(f => ro(path.join(paths.ROOT, f)));
+    return ['/usr/bin/bwrap', '--unshare-all', '--share-net', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv', // the net for WRAPI on 127.0.0.1
+      '--setenv', 'PATH', '/usr/bin', '--setenv', 'HOME', '/tmp/home', '--setenv', 'LANG', 'C.UTF-8',
+      '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64', '--ro-bind-try', '/etc/ld.so.cache', '/etc/ld.so.cache',
+      '--proc', '/proc', '--dev', '/dev', '--size', String(64 * MB), '--tmpfs', '/tmp', '--dir', '/tmp/home', ...(argv[0].startsWith('/usr/') ? [] : ro(fs.realpathSync(argv[0]))), ...code,
+      this.meta(id).profile.write ? '--bind' : '--ro-bind', this.work(id), this.work(id), ...ro(this.inbox(id)), '--bind', this._execDir(id), this._execDir(id), '--chdir', '/tmp', '--',
+      argv[0].startsWith('/usr/') ? argv[0] : fs.realpathSync(argv[0]), ...argv.slice(1)];
+  }
+
+  _execDir(id) { return path.join(this.runDir(id), 'exec'); }
+
+  // Socket for bin/guest-exec: this box and nothing else, only while a program of ours works on it.
+  _serve(id) {
+    return ipc.createServer(path.join(this._execDir(id), 'sock'), (op, args, { signal }) => {
+      if (op !== 'guest-exec' || args.id !== id) throw new Error('not here');
+      return this.execRequest(args, { signal, spool: path.join(this._execDir(id), 'stdin') });
+    });
+  }
+
+  // Server side of bin/guest-exec. args.stdin: name of a file in the spool.
+  async execRequest({ id, argv, stdin }, { signal, spool } = {}) {
+    if (!Array.isArray(argv) || !argv.length || !argv.every(a => typeof a === 'string')) throw new Error('argv: a list of strings');
+    let stdinFd;
+    if (stdin) {
+      if (!/^[0-9a-f]{32}$/.test(stdin)) throw new Error('bad stdin file');
+      const file = path.join(spool, stdin);
+      stdinFd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      fs.unlinkSync(file);
+    }
+    try {
+      if (stdinFd !== undefined) { const st = fs.fstatSync(stdinFd); if (!st.isFile() || st.size > MAX_STDIN) throw new Error('bad stdin file'); }
+      const r = await this.exec(id, { argv, stdinFd, signal, raw: true, maxOutput: MAX_RAW });
+      return { ...r, output: r.output.toString('base64') };
+    } finally { if (stdinFd !== undefined) fs.closeSync(stdinFd); }
+  }
+
+  async _host(id, l, argv, { stdin, onLine, signal }) {
+    if (!l.server) l.server = this._serve(id);
+    l.served = (l.served || 0) + 1;
+    try { await l.server; return await this._hostRun(id, l, argv, { stdin, onLine, signal }); }
+    finally { if (--l.served === 0) { const s = l.server; l.server = null; await s.then(x => x.close(), () => {}); } }
+  }
+
+  _hostRun(id, l, argv, { stdin, onLine, signal }) {
     const what = `w${newId('x').slice(1)}`;
     return new Promise((resolve, reject) => {
-      const child = spawn('/usr/bin/systemd-run', [...this._unitArgs(id, what, slice(id), '-p', 'NoNewPrivileges=yes', '-p', `RuntimeMaxSec=${HOST_HOURS * 3600}`), '--pipe', '--wait', '--', ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn('/usr/bin/systemd-run', [...this._unitArgs(id, what, slice(id), '-p', 'NoNewPrivileges=yes', '-p', `RuntimeMaxSec=${HOST_HOURS * 3600}`), '--pipe', '--wait', '--', ...this._hostArgs(id, argv)], { stdio: ['pipe', 'pipe', 'pipe'] });
       let buf = '';
       let stderr = '';
       child.stdout.setEncoding('utf8');
@@ -456,7 +534,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   // argv prefix: `<runner> -- argv...` runs argv in the box, see bin/guest-exec.
   runner(id) {
     this.meta(id);
-    return [process.execPath, path.join(paths.ROOT, 'bin', 'guest-exec'), '--socket', this.socketPath || paths.socketPath(), id];
+    return [process.execPath, path.join(paths.ROOT, 'bin', 'guest-exec'), '--socket', path.join(this._execDir(id), 'sock'), id];
   }
 
   // ---- background jobs ---------------------------------------------------------
@@ -465,13 +543,15 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   _keeper(id, p, l) {
     return (l.keeping ||= (async () => {
       if (l.keep) return;
-      const what = 'keep';
-      await this._podman(['rm', '-f', '-i', '-t', '0', nameOf(id, what)]);
-      const r = await run('/usr/bin/systemd-run', [...this._unitArgs(id, what, inner(id), '-p', `RuntimeMaxSec=${JOB_HOURS * 3600}`), '--', ...this._runArgs(id, p, what), 'sleep', 'infinity']);
+      const r = await run('/usr/bin/systemd-run', [...this._unitArgs(id, 'keep', inner(id), '-p', `RuntimeMaxSec=${JOB_HOURS * 3600}`), '--', ...this._runArgs(id, p), 'sleep', 'infinity']);
       if (r.code !== 0) throw new Error('the sandbox did not start');
-      for (let i = 0; i < 40; i++) {
-        // guest-entry starts the command last, so with network the bridge is up by then.
-        if ((await this._podman(['exec', nameOf(id, what), '/usr/bin/pgrep', '-x', 'sleep'])).code === 0) { l.keep = true; return; }
+      for (let i = 0; i < 60; i++) {
+        l.jail = await this._jailPid(id);
+        if (l.jail) {
+          // guest-entry starts the command last, so with network the bridge is up by then.
+          const [file, ...args] = this._inJail(l, ['/usr/bin/podman', 'exec', 'box', '/usr/bin/pgrep', '-x', 'sleep']);
+          if ((await run(file, args)).code === 0) { l.keep = true; return; }
+        }
         await sleep(50);
       }
       await this.stop(id);
@@ -497,7 +577,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
       const r = await run('/usr/bin/systemd-run', [...this._unitArgs(id, what, inner(id), '-p', 'LogRateLimitBurst=2000'), '--',
         // Counted here, outside the box: the journal is the host's, and a flood would push out everything else in it.
         '/usr/bin/bash', '-c', `"$@" 2>&1 | { /usr/bin/stdbuf -o0 /usr/bin/head -c ${JOB_LOG}; /usr/bin/cat > /dev/null; }`, 'job',
-        ...this._execArgs(id, what, ['/bin/bash', '-c', command], false)]);
+        ...this._execArgs(l, what, ['/bin/bash', '-c', command], false)]);
       if (r.code !== 0) throw new Error('the job did not start');
       const meta = this.meta(id);
       meta.jobs[name] = { command, startedAt: new Date().toISOString(), port: null };
@@ -522,13 +602,14 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     const since = this.meta(id).jobs[name]?.startedAt;
     if (!since) throw new Error(`no job ${name}`);
     const r = await run('/usr/bin/journalctl', ['--user', '-u', unitOf(id, `j${name}`), '-n', String(Math.min(Math.max(lines, 1), 500)), '-o', 'cat', '--no-pager', '_TRANSPORT=stdout', '--since', `@${Math.floor(Date.parse(since) / 1000)}`]);
-    return r.stdout.split('\n').filter(x => !x.includes(this.root) && !x.includes(os.homedir())).join('\n').trimEnd(); // podman's own errors name host paths
+    return r.stdout.trimEnd();
   }
 
   async stopJob(id, name) {
     if (!JOB_RE.test(String(name))) throw new Error('bad job name');
     this.meta(id);
-    if (this._state(id).keep) await this._killInside(id, `j${name}`);
+    const l = this._state(id);
+    if (l.keep) await this._killInside(l, `j${name}`);
     await systemctl('stop', `${unitOf(id, `j${name}`)}.service`);
     await this._endKeeper(id);
   }
@@ -603,8 +684,21 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
       record: e => { l.netLog.push({ ts: Date.now(), ...e }); if (l.netLog.length > 200) l.netLog.shift(); },
     });
     server.maxConnections = CONNECTIONS;
+    const n = l.net ||= { since: Date.now(), done: 0, open: new Set() };
+    server.on('connection', c => { n.open.add(c); c.once('close', () => { n.open.delete(c); n.done += c.bytesRead + c.bytesWritten; }); });
+    const meter = setInterval(() => { if (this._spent(l)) for (const c of n.open) c.destroy(); }, 1000);
+    meter.unref();
+    server.once('close', () => clearInterval(meter));
     try { await egress.listen(server, path.join(this.runDir(id), 'net', 'proxy.sock')); }
     catch (e) { l.proxy = null; throw e; }
+  }
+
+  // Has the box used up its traffic of this hour? Nobody should fill our line.
+  _spent(l, now = Date.now()) {
+    const n = l.net;
+    if (!n) return false;
+    if (now - n.since > 3600e3) { n.since = now; n.done = -[...n.open].reduce((s, c) => s + c.bytesRead + c.bytesWritten, 0); }
+    return n.done + [...n.open].reduce((s, c) => s + c.bytesRead + c.bytesWritten, 0) > NET_BYTES;
   }
 
   netMode(id) { return this.meta(id).profile.net ? 'allowlist' : 'off'; }
@@ -612,7 +706,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   // The list or nothing. Nobody is asked.
   async decide(id, host) {
     const m = this.meta(id);
-    return m.profile.net === true && egress.matchesDomain(this.settings.get('guestNetAllow', { bot: m.bot }), host);
+    return m.profile.net === true && !this._spent(this._state(id)) && egress.matchesDomain(this.settings.get('guestNetAllow', { bot: m.bot }), host);
   }
 
   // ---- lifecycle -------------------------------------------------------------------
@@ -620,18 +714,15 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   async stop(id) {
     this.dir(id);
     const l = this._state(id);
-    const was = l.keep || l.active;
     l.keep = false;
+    l.jail = null;
     if (this.cgroup) try { fs.writeFileSync(path.join(this._cg(id), 'cgroup.kill'), '1'); } catch { /* nothing runs */ }
     await systemctl('stop', slice(id));
-    if (was) await this._clean(id);
     l.proxy?.close();
     l.proxy?.closeAllConnections();
     l.proxy = null;
     this._idle(l);
   }
-
-  _clean(id) { return this._podman(['rm', '-f', '-t', '0', '--filter', `label=agentbot.bot=${this.tag}`, ...(id ? ['--filter', `label=agentbot.box=${id}`] : [])]); }
 
   async remove(id) {
     this.meta(id);
@@ -649,13 +740,12 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   }
 
   // Unlike the owner's sandboxes nothing survives a restart of the bot: while it
-  // was away nobody watched. Only containers with our label are touched.
+  // was away nobody watched. Only boxes of ours are touched.
   async recover() {
-    const r = await this._podman(['ps', '-a', '--filter', `label=agentbot.bot=${this.tag}`, '--format', '{{.Label "agentbot.box"}}']);
-    if (r.code !== 0) throw new Error(`podman: ${r.stderr.trim().slice(0, 200)}`);
-    const ids = new Set(r.stdout.split('\n').filter(x => ID.test(x)));
+    const r = await systemctl('list-units', '--plain', '--no-legend', '--full', 'agentbot-guests-*.slice');
+    const ids = new Set([...r.stdout.matchAll(/agentbot-guests-(g\w{5})\.slice/g)].map(m => m[1]).filter(id => this.has(id)));
     for (const id of ids) await systemctl('stop', slice(id));
-    if (ids.size) { await this._clean(); this.log(`[guest] stopped ${ids.size} box(es) left from the last run`); }
+    if (ids.size) this.log(`[guest] stopped ${ids.size} box(es) left from the last run`);
   }
 
   // Every minute: ends containers without jobs, deletes boxes nobody came back to.
