@@ -118,3 +118,18 @@ test('sandbox isolation, limits, jobs and files', { skip: !usable && 'needs bwra
   assert.equal(m.has(id), false);
   assert.throws(() => m.dir('../x'), /bad sandbox id/);
 });
+
+test('recover() stops leftovers of its own instance only', { skip: !usable && 'needs bwrap, socat and a systemd user session' }, async t => {
+  const make = n => new SandboxManager({ root: path.join(TMP, n), runRoot: path.join(TMP, `${n}-run`), settings: new Settings({ file: path.join(TMP, `${n}.json`), config: normalize({ ownerId: OWNER }) }) });
+  const [a, b] = [make('inst-a'), make('inst-b')];
+  const { id } = a.create({ name: 'mine' });
+  t.after(async () => { await a.remove(id).catch(() => {}); a.close(); b.close(); });
+  await a.start(id);
+  await b.recover();
+  assert.ok(await a._holderPid(id), 'another instance left it alone');
+  const meta = a.meta(id);
+  fs.rmSync(path.join(a.dir(id), 'meta.json')); // deleted while its bot was away
+  await a.recover();
+  assert.equal(await a._holderPid(id), null);
+  a.save(meta);
+});

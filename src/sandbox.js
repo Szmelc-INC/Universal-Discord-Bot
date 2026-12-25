@@ -528,7 +528,12 @@ class SandboxManager {
   async recover() {
     const r = await systemctl('list-units', '--plain', '--no-legend', '--full', 'agentbot-*-net.service');
     for (const [, id] of r.stdout.matchAll(/agentbot-(\w+)-net\.service/g)) {
-      if (!this.has(id)) { await systemctl('stop', this._slice(id)); continue; }
+      if (!this.has(id)) {
+        // Left over from a sandbox of ours, or one of another instance (tests, a second bot)?
+        const { stdout } = await systemctl('show', '-p', 'ExecStart', `agentbot-${id}-net.service`);
+        if (stdout.includes(`${this.runDir(id)}/`)) await systemctl('stop', this._slice(id));
+        continue;
+      }
       try {
         await this.start(id);
         for (const j of await this.jobs(id)) if (j.active && j.innerPort) await this.publish(id, j.innerPort, j.name);
