@@ -23,7 +23,7 @@ const ipc = require('../src/ipc');
 const PROFILE = { write: true, net: false, jobs: false, memoryMb: 256, cpuPct: 200, tasksMax: 64, diskMb: 32, execTimeoutSec: 30 };
 const runRoot = path.join(process.env.XDG_RUNTIME_DIR || TMP, `agentbot-gtest-${process.pid}`); // sockets need a short path
 const socketPath = path.join(runRoot, 'bot.sock');
-const settings = new Settings({ file: path.join(TMP, 'g-settings.json'), config: normalize({ ownerId: OWNER, settings: { netAllow: ['ok.example.com'] } }) });
+const settings = new Settings({ file: path.join(TMP, 'g-settings.json'), config: normalize({ ownerId: OWNER, settings: { netAllow: ['ok.example.com'], guestNetAllow: ['ok.example.com'] } }) });
 const web = http.createServer((q, s) => s.end(`HELLO ${q.headers.host}`)).listen(0, '127.0.0.1');
 const log = [];
 const make = (o = {}) => new Boxes({
@@ -106,6 +106,31 @@ test('boxes: forwarding by id, profiles, failing closed', async () => {
   await b.guests.sweep(Date.now() + 2.5 * 86400e3);
   assert.ok(!b.has(g));
   await b.remove(h);
+});
+
+test('guest: network allowlist is its own, narrower than the owner\'s', () => {
+  // A fresh facade on default settings: the owner's netAllow keeps github etc.,
+  // guests get guestNetAllow, which must not include the general-purpose,
+  // upload-capable hosts and must not be widened by the owner's own list.
+  const s = new Settings({ file: path.join(TMP, 'gn-settings.json'), config: normalize({ ownerId: OWNER }) });
+  const gb = make({ settings: s, guestRoot: path.join(TMP, 'gn-boxes') });
+  const g = gb.createGuest({ name: 'n', bot: 'agents', owner: '1', profile: { ...PROFILE, net: true } }).id;
+  const d = host => gb.decide(g, host);
+  return (async () => {
+    assert.equal(await d('registry.npmjs.org'), true, 'package registries stay allowed for guests');
+    assert.equal(await d('pypi.org'), true);
+    assert.equal(await d('github.com'), false, 'guests may not reach github.com (data upload channel)');
+    assert.equal(await d('raw.githubusercontent.com'), false);
+    // The owner widening their own sandbox allowlist must not touch guests.
+    s.set('netAllow', ['evil.example.com', 'github.com', 'registry.npmjs.org'], 'global');
+    assert.equal(await d('evil.example.com'), false, 'owner netAllow does not leak to guests');
+    assert.equal(await d('github.com'), false);
+    // The guest list, and only it, controls guests.
+    s.set('guestNetAllow', ['evil.example.com'], 'global');
+    assert.equal(await d('evil.example.com'), true);
+    assert.equal(await d('registry.npmjs.org'), false, 'guestNetAllow replaces, it is the whole list');
+    await gb.remove(g);
+  })();
 });
 
 const { pins } = b.guests;
@@ -320,4 +345,22 @@ test('guest: hostUnit runs our program in the slice of the box', { skip }, async
   assert.match(lines[1], new RegExp(`agentbot-guests-${id}\\.slice/agentbot-guests-${id}-w`));
   await b.remove(id);
   assert.equal(b.has(id), false);
+});
+
+test('guest: a job cannot flood the journal, old attachments make room', { skip }, async () => {
+  const gb = make();
+  const { id } = gb.createGuest({ name: 'flood', bot: 'agents', owner: '1', profile: { ...PROFILE, write: true, jobs: true, diskMb: 2 } });
+  try {
+    await gb.startJob(id, { name: 'flood', command: 'echo first; l=$(head -c 40000 /dev/zero | tr "\\0" A); while :; do echo "$l"; done' });
+    await new Promise(r => setTimeout(r, 4000));
+    const bytes = () => Number(spawnSync('/usr/bin/bash', ['-c', `/usr/bin/journalctl --user -u agentbot-guests-${id}-jflood -o cat --no-pager _TRANSPORT=stdout | /usr/bin/wc -c`], { encoding: 'utf8' }).stdout);
+    const n = bytes();
+    assert.ok(n > 1000 && n < 5 * 2 ** 20, `${n} bytes`);
+    assert.ok((await gb.jobs(id))[0].active, 'the job itself goes on');
+    await gb.stopJob(id, 'flood');
+    for (let i = 0; i < 5; i++) gb.addInbox(id, `a${i}.bin`, Buffer.alloc(700 * 1024));
+    const left = fs.readdirSync(gb.inbox(id));
+    assert.deepEqual(left.sort(), ['a3.bin', 'a4.bin']);
+    assert.throws(() => gb.addInbox(id, 'big', Buffer.alloc(3 * 2 ** 20)), /larger than/);
+  } finally { await gb.remove(id); }
 });

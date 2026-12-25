@@ -119,8 +119,9 @@ Isolation, all of it required (a box that cannot get it does not start; there is
 - rootless podman + gVisor (`runsc`): the guest talks to a user-space kernel, not to ours. No docker group, no root daemon;
 - read-only image, no capabilities, `no-new-privileges`, not root inside, nothing mounted except `/work` (read-only unless
   `write`), `/inbox` (read-only) and, with `net`, the socket of the egress proxy;
-- no network device. With `net` the only way out is `src/egress.js` with the domain allowlist (`netAllow`). An unknown
-  domain is refused; guests never cause a question to the owner;
+- no network device. With `net` the only way out is `src/egress.js` with the guests' own domain allowlist
+  (`guestNetAllow`, narrower than the owner's `netAllow` and never widened by it). An unknown domain is refused; guests
+  never cause a question to the owner;
 - no published ports on the host, no host paths or user names visible inside;
 - limits from the profile, one slice `agentbot-guests.slice` with a ceiling for all guests together, disk use watched
   while a command runs.
@@ -135,7 +136,9 @@ How it works, and what it does not do:
 - Disk use is measured about once a second, so fast writers can overshoot before they are killed. No single file
   can outgrow `diskMb`. Over the limit commands still run but cannot write, so that files can be deleted.
 - Disk bandwidth is not limited (the user session has no io controller). The CPU type and the number of cores are visible.
-- An allowed domain is allowed for everything it offers: `github.com` also takes uploads.
+- What a job writes to the journal is cut at 4 MB; the inbox counts on its own up to the disk limit, the oldest files go first.
+- An allowed domain is allowed for everything it offers, both directions: whatever is on `guestNetAllow` can also take
+  uploads, so the default list is package registries only (no `github.com`). The owner can add hosts per bot.
 
 `bin/agentbot guest-exec <id> -- argv...` (or the lighter `bin/guest-exec`) runs argv in the box through the control
 socket: binary stdin up to 32 MB, stdout = combined output (up to 8 MB) and nothing else, same exit code, killed when the
