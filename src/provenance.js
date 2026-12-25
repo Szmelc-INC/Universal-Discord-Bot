@@ -47,14 +47,15 @@ Handoff, channel, quoted and files blocks are background with their own authors:
 }
 
 // The user turn. from: actor or author(). quoted: { text, from, at }; context:
-// [{ from, at, text }], oldest first; files: lines; history: tag => text.
-function wrap(from, text, { quoted, context, files, history, at = new Date().toISOString() } = {}) {
+// [{ from, at, text }], oldest first; files: lines; history: tag => text; extra:
+// more header fields of ours.
+function wrap(from, text, { quoted, context, files, history, extra, at = new Date().toISOString() } = {}) {
   if (!from?.id) throw new Error('provenance needs an author');
   if (typeof quoted === 'string') quoted = { text: quoted };
   const parts = tag => {
     const block = (name, body) => body && `<${name}-${tag}>\n${body}\n</${name}-${tag}>`;
     return [
-      line({ block: tag, author: short(from), sent: VIA[from.via] || 'Discord', where: where(from), at, ...(!from.owner && { note: 'not the owner' }) }),
+      line({ block: tag, author: short(from), sent: VIA[from.via] || 'Discord', where: where(from), at, ...extra }),
       block('handoff', history?.(tag)),
       context?.length && block('channel', context.map(m => line({ author: short(m.from), at: m.at, text: m.text })).join('\n')),
       quoted?.text && block('quoted', `${line({ author: short(quoted.from), at: quoted.at })}\n${quoted.text}`),
