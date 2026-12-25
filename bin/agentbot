@@ -26,6 +26,19 @@ Sandboxes
   guest status | guest setup                      (boxes for other people: gVisor runtime, image, limits)
   guest-exec <id> -- argv...                      (run in a guest box: stdin in, combined output out, same exit code)
 
+Access (who else may use the bots; ACCESS.md has the rules)       alias: acl
+  access                              overview: groups, bans, switches, panic
+  access who <user> | access check <user> <capability>              [--on PLACE] [--bot NAME]   (why something is allowed or not)
+  access groups | access group <name> [add|rm <user>...]
+  access group-new <name> [--rank 1..49] [--label L] [--copy szmelc|everyone] | access group-rm <name>
+  access allow|deny <capability|*> <user|group:NAME> [--on PLACE] [--bot NAME] [--for 7d] [--note N]
+  access off|on <capability|*> [--on PLACE] [--bot NAME] [--for 2h]  (switch a feature off for everybody, and back on)
+  access rules | access rule-rm <id> | access bans
+  access ban <user> [--on guild:ID] [--for 7d] [--reason R] | access unban <user> [--on guild:ID]
+  access limit <user|group:NAME> [<limit> <number|default>]
+  access panic [on|off] | access log [-n 30]
+  <user>: ID, @ID or user:ID. PLACE: guild:ID, channel:ID or dm (default: everywhere). --for: 30m, 12h, 7d, or --until ISO-DATE
+
 Messaging
   send <target> [text...] [--file PATH]... [--stdin] [--reply-to ID] [--ping]
   read <target> [--since ID|ISO|10m] [--limit N]
@@ -98,6 +111,55 @@ function unitActive() {
   catch { return false; }
 }
 
+// ---- access
+const day = iso => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
+const placeOf = p => (p.channelId ? `channel:${p.channelId}` : p.guildId ? `guild:${p.guildId}` : 'dm');
+const fmtRule = r => [`${r.id}  ${r.effect.padEnd(5)} ${r.cap.padEnd(14)} ${r.who === '*' ? 'everybody (switch)' : r.who}`, r.where !== '*' && `on ${r.where}`, r.bot !== '*' && `bot ${r.bot}`, r.until && `until ${day(r.until)}`, r.note && `"${r.note}"`].filter(Boolean).join('  ');
+const fmtBan = b => [b.user, b.guildId ? `on guild:${b.guildId}` : 'everywhere', b.until ? `until ${day(b.until)}` : 'for good', b.reason && `"${b.reason}"`].filter(Boolean).join('  ');
+const fmtLimits = l => Object.entries(l).map(([k, v]) => `${k}=${v}`).join(' ');
+const fmtGroup = g => `${g.name.padEnd(24)} rank ${String(g.rank).padStart(2)}  ${g.name === 'everyone' ? 'whoever is in no other group' : `${g.members.length} member(s)${g.members.length ? `: ${g.members.join(' ')}` : ''}`}${g.copy ? `  (like ${g.copy})` : ''}`;
+const fmtWhy = d => `${d.why}${d.rule ? ` (${d.rule.id})` : ''}`;
+const fmtList = (l, fmt, none) => l.map(fmt).join('\n') || none;
+const ACCESS_FMT = {
+  show: s => [
+    `panic    ${s.panic ? 'ON: nobody but the owner is served' : 'off'}`,
+    ...(s.broken ? [`WARNING  access.json is broken: ${s.broken}`] : []),
+    '', 'Groups', ...s.groups.map(g => `  ${fmtGroup(g)}`),
+    '', 'Rules', ...(s.rules.length ? s.rules.map(r => `  ${fmtRule(r)}`) : ['  (none: the defaults of the groups apply)']),
+    '', 'Bans', ...(s.bans.length ? s.bans.map(b => `  ${fmtBan(b)}`) : ['  (none)']),
+  ].join('\n'),
+  who: w => [
+    `user     ${w.id}`, `group    ${w.group}`, `banned   ${w.ban ? fmtBan(w.ban) : 'no'}`, `asked at ${placeOf(w.place)}`,
+    `used     ${w.usage.runsPerHour}/${w.limits.runsPerHour} this hour, ${w.usage.runsPerDay}/${w.limits.runsPerDay} today`, `limits   ${fmtLimits(w.limits)}`,
+    ...w.bots.flatMap(b => ['', `bot ${b.bot}`, ...b.caps.map(c => `  ${c.allow ? 'yes' : 'no '}  ${c.cap.padEnd(14)} ${fmtWhy(c)}`)]),
+  ].join('\n'),
+  check: l => l.map(d => `${d.bot.padEnd(8)} ${d.allow ? 'yes' : 'no '}  ${d.cap} at ${placeOf(d.place)}: ${fmtWhy(d)}`).join('\n'),
+  allow: fmtRule, deny: fmtRule, off: fmtRule,
+  on: r => [...r.removed.map(x => `removed  ${fmtRule(x)}`), ...r.remaining.map(x => `still off ${fmtRule(x)}`)].join('\n'),
+  'rule-rm': r => `removed  ${fmtRule(r)}`,
+  rules: l => fmtList(l, fmtRule, '(no rules)'),
+  groups: l => fmtList(l, fmtGroup),
+  group: g => `${fmtGroup(g)}\nlimits   ${fmtLimits(g.limits)}\n${Object.entries(g.caps).map(([b, c]) => `defaults ${b}: ${c.join(', ')}`).join('\n')}`,
+  'group-new': g => `created ${g.name} (rank ${g.rank}, like ${g.copy})`,
+  'group-rm': r => `removed ${r.removed}`,
+  ban: b => `banned   ${fmtBan(b)}`,
+  unban: r => `unbanned ${r.user} ${r.guildId ? `on guild:${r.guildId}` : 'everywhere'}`,
+  bans: l => fmtList(l, fmtBan, '(no bans)'),
+  limit: r => `${r.target}  ${r.key ? `${r.key} = ${r.limits[r.key]}` : fmtLimits(r.limits)}`,
+  panic: r => `panic ${r.panic ? 'ON: nobody but the owner is served' : 'off'}`,
+  log: l => fmtList(l, ({ ts, what, by, ...rest }) => `[${ts.replace('T', ' ').slice(0, 19)}] ${what}${by ? ` by ${by}` : ''}  ${Object.entries(rest).filter(([, v]) => v !== null && v !== '').map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`).join(' ')}`, '(empty)'),
+};
+// action -> positional words to arguments
+const ACCESS_ARGS = {
+  show: () => ({}), rules: () => ({}), groups: () => ({}), bans: () => ({}), log: () => ({}),
+  who: ([id]) => ({ id }), check: ([id, cap]) => ({ id, cap }), ban: ([id]) => ({ id }), unban: ([id]) => ({ id }), 'rule-rm': ([id]) => ({ id }),
+  allow: ([cap, who]) => ({ cap, who }), deny: ([cap, who]) => ({ cap, who }), off: ([cap]) => ({ cap }), on: ([cap]) => ({ cap }),
+  group: ([name, op, ...ids]) => ({ name, op, ids }), 'group-new': ([name]) => ({ name }), 'group-rm': ([name]) => ({ name }),
+  limit: ([target, key, value]) => ({ target, key, value }), panic: ([state]) => ({ state }),
+};
+const ACCESS_WORDS = { who: 1, check: 2, ban: 1, unban: 1, 'rule-rm': 1, allow: 2, deny: 2, off: 1, on: 1, group: 1, 'group-new': 1, 'group-rm': 1, limit: 1 };
+const ACCESS_MAX = { check: 2, allow: 2, deny: 2, limit: 3, group: Infinity, panic: 1 };
+
 const size = n => (n === null ? '?' : n < 1048576 ? `${Math.round(n / 1024)}K` : `${(n / 1048576).toFixed(1)}M`);
 const LONG = { timeoutMs: 0 };
 
@@ -141,6 +203,24 @@ const commands = {
     const all = (await call('settings')).filter(x => sub !== 'get' || x.key === key);
     if (!all.length) die(`unknown setting "${key}"`);
     return out(all, l => l.map(x => `${x.key.padEnd(16)} ${String(x.value).slice(0, 60).padEnd(24)} [${x.source}] ${x.help}`).join('\n'));
+  },
+
+  async access(argv) {
+    const str = { type: 'string' };
+    const { values: v, positionals: [action = 'show', ...words] } = opts(argv, { on: str, for: str, until: str, note: str, reason: str, guild: str, channel: str, parent: str, rank: str, label: str, copy: str, n: { ...str, short: 'n' } });
+    if (!Object.hasOwn(ACCESS_ARGS, action)) die(`access: unknown action "${action}"; try \`agentbot help\``);
+    // Too many words is a mistake too: a dropped word could change who is meant.
+    if (words.length < (ACCESS_WORDS[action] || 0) || words.length > (ACCESS_MAX[action] ?? ACCESS_WORDS[action] ?? 0)) die(`usage: see \`agentbot help\`, "access ${action}"`);
+    // An option that would be ignored is refused: "limit … --on guild:ID" is not a thing.
+    if (v.on && !['who', 'check', 'allow', 'deny', 'off', 'on', 'ban', 'unban'].includes(action)) die(`access ${action} knows no --on`);
+    if ((v.for || v.until) && !['allow', 'deny', 'off', 'ban'].includes(action)) die(`access ${action} knows no --for`);
+    if (v.for && v.until) die('use --for or --until, not both');
+    const r = await call('access', {
+      action, ...ACCESS_ARGS[action](words), where: v.on, until: v.for ?? v.until, note: v.note, reason: v.reason,
+      guild: v.guild, channel: v.channel, parent: v.parent, rank: v.rank, label: v.label, copy: v.copy, n: v.n && Number(v.n),
+    });
+    out(r, ACCESS_FMT[action]);
+    if (action === 'check' && !r.some(d => d.allow)) process.exitCode = 1;
   },
 
   async sbx(argv) {
@@ -382,6 +462,8 @@ const commands = {
     out(hits, h => h.map(docs.render).join('\n\n') || '(no matches)');
   },
 };
+
+commands.acl = commands.access;
 
 (async () => {
   const argv = process.argv.slice(2);
