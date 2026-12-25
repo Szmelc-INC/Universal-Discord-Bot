@@ -346,3 +346,21 @@ test('guest: hostUnit runs our program in the slice of the box', { skip }, async
   await b.remove(id);
   assert.equal(b.has(id), false);
 });
+
+test('guest: a job cannot flood the journal, old attachments make room', { skip }, async () => {
+  const gb = make();
+  const { id } = gb.createGuest({ name: 'flood', bot: 'agents', owner: '1', profile: { ...PROFILE, write: true, jobs: true, diskMb: 2 } });
+  try {
+    await gb.startJob(id, { name: 'flood', command: 'echo first; l=$(head -c 40000 /dev/zero | tr "\\0" A); while :; do echo "$l"; done' });
+    await new Promise(r => setTimeout(r, 4000));
+    const bytes = () => Number(spawnSync('/usr/bin/bash', ['-c', `/usr/bin/journalctl --user -u agentbot-guests-${id}-jflood -o cat --no-pager _TRANSPORT=stdout | /usr/bin/wc -c`], { encoding: 'utf8' }).stdout);
+    const n = bytes();
+    assert.ok(n > 1000 && n < 5 * 2 ** 20, `${n} bytes`);
+    assert.ok((await gb.jobs(id))[0].active, 'the job itself goes on');
+    await gb.stopJob(id, 'flood');
+    for (let i = 0; i < 5; i++) gb.addInbox(id, `a${i}.bin`, Buffer.alloc(700 * 1024));
+    const left = fs.readdirSync(gb.inbox(id));
+    assert.deepEqual(left.sort(), ['a3.bin', 'a4.bin']);
+    assert.throws(() => gb.addInbox(id, 'big', Buffer.alloc(3 * 2 ** 20)), /larger than/);
+  } finally { await gb.remove(id); }
+});

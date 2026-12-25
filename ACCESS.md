@@ -132,6 +132,7 @@ How it works, and what it does not do:
 - Disk use is measured about once a second, so fast writers can overshoot before they are killed. No single file
   can outgrow `diskMb`. Over the limit commands still run but cannot write, so that files can be deleted.
 - Disk bandwidth is not limited (the user session has no io controller). The CPU type and the number of cores are visible.
+- What a job writes to the journal is cut at 4 MB; the inbox counts on its own up to the disk limit, the oldest files go first.
 - An allowed domain is allowed for everything it offers, both directions: whatever is on `guestNetAllow` can also take
   uploads, so the default list is package registries only (no `github.com`). The owner can add hosts per bot.
 

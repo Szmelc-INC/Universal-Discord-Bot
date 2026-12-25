@@ -43,6 +43,8 @@ const MIN_FILES = 2000;
 const MIN_FREE = 5 * 1024 ** 3;  // guests stop earlier than the owner's sandboxes
 const MAX_OUTPUT = 256 * 1024;
 const MAX_JOBS = 8;
+const JOB_LOG = 4 * MB;    // what one job may write to the journal; the rest is dropped
+const HOST_HOURS = 2;     // hostUnit() at the latest, should its own time limit fail
 const JOB_HOURS = 6;      // a box with jobs is restarted at the latest after this
 const KEEP_DAYS = 30;
 const CONNECTIONS = 64;   // through the proxy, per box
@@ -425,7 +427,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   _host(id, l, argv, { stdin, onLine, signal }) {
     const what = `w${newId('x').slice(1)}`;
     return new Promise((resolve, reject) => {
-      const child = spawn('/usr/bin/systemd-run', [...this._unitArgs(id, what, slice(id), '-p', 'NoNewPrivileges=yes'), '--pipe', '--wait', '--', ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn('/usr/bin/systemd-run', [...this._unitArgs(id, what, slice(id), '-p', 'NoNewPrivileges=yes', '-p', `RuntimeMaxSec=${HOST_HOURS * 3600}`), '--pipe', '--wait', '--', ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
       let buf = '';
       let stderr = '';
       child.stdout.setEncoding('utf8');
@@ -492,7 +494,10 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
       if (p.over) throw new Error(p.over);
       await this._keeper(id, p, l);
       const what = `j${name}`;
-      const r = await run('/usr/bin/systemd-run', [...this._unitArgs(id, what, inner(id), '-p', 'LogRateLimitBurst=2000'), '--', ...this._execArgs(id, what, ['/bin/bash', '-c', command], false)]);
+      const r = await run('/usr/bin/systemd-run', [...this._unitArgs(id, what, inner(id), '-p', 'LogRateLimitBurst=2000'), '--',
+        // Counted here, outside the box: the journal is the host's, and a flood would push out everything else in it.
+        '/usr/bin/bash', '-c', `"$@" 2>&1 | { /usr/bin/stdbuf -o0 /usr/bin/head -c ${JOB_LOG}; /usr/bin/cat > /dev/null; }`, 'job',
+        ...this._execArgs(id, what, ['/bin/bash', '-c', command], false)]);
       if (r.code !== 0) throw new Error('the job did not start');
       const meta = this.meta(id);
       meta.jobs[name] = { command, startedAt: new Date().toISOString(), port: null };
@@ -577,8 +582,14 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   }
 
   // Returns the path as commands see it; a host path is not for guests' prompts.
+  // The inbox counts on its own, up to the disk limit: the oldest files make room.
   addInbox(id, name, data) {
-    this.meta(id);
+    const max = this.meta(id).profile.diskMb * MB;
+    if (data.length > max) throw new Error('larger than the disk limit of this sandbox');
+    const dir = this.inbox(id); // only we write here
+    const old = fs.readdirSync(dir).map(f => ({ f: path.join(dir, f), st: fs.lstatSync(path.join(dir, f)) })).sort((a, b) => a.st.mtimeMs - b.st.mtimeMs);
+    let sum = old.reduce((n, x) => n + x.st.size, data.length);
+    while (old.length && (sum > max || old.length >= MIN_FILES)) { const x = old.shift(); fs.unlinkSync(x.f); sum -= x.st.size; }
     return `/inbox/${path.basename(SandboxManager.prototype.addInbox.call(this, id, name, data))}`;
   }
 
