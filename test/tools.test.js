@@ -273,11 +273,16 @@ test('surface: a mention allows one user and nothing else', async () => {
 
 test('Run code: the owner runs code of others in a guest box, their own on the host', async () => {
   const { app, cmd } = await start();
-  const code = { content: '```sh\nid\n```' };
-  await cmd(OWNER, 'Run code', {}, { targetMessage: msg(code.content) });
-  await cmd(OWNER, 'Run code', {}, { targetMessage: msg(code.content, { author: { id: OWNER, username: 'o', bot: false } }) });
-  const [foreign, own] = app.sandboxes.calls.filter(c => c[0] === 'exec').map(c => app.sandboxes.meta(c[1]));
-  assert.equal(foreign.owner, OWNER);
-  assert.ok(foreign.profile.memoryMb <= 1024);
-  assert.equal(own.owner ?? null, null);
+  let host = 0;
+  const { scratch } = app.sandboxes;
+  app.sandboxes.scratch = () => { host++; return scratch(); };
+  const content = '```sh\nid\n```';
+  await cmd(OWNER, 'Run code', {}, { targetMessage: msg(content) });
+  assert.equal(host, 0);
+  const [, id] = app.sandboxes.calls.find(c => c[0] === 'exec');
+  const box = app.sandboxes.meta(id);
+  assert.equal(box.owner, OWNER);
+  assert.ok(box.profile.memoryMb <= 1024);
+  await cmd(OWNER, 'Run code', {}, { targetMessage: msg(content, { author: { id: OWNER, username: 'o', bot: false } }) });
+  assert.equal(host, 1);
 });
