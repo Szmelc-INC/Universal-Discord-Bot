@@ -97,7 +97,8 @@ By default a session gets an empty sandbox. `/new path:~/Projects-5/x`, a first 
 - a directory has one sandbox, shared by its sessions. Deleting that sandbox keeps the directory.
 
 People other than the owner never get such a sandbox: their code runs in guest boxes (rootless podman with gVisor, see
-[ACCESS.md](ACCESS.md) section 4). They need `agentbot guest setup` once; without it guests cannot run anything.
+[ACCESS.md](ACCESS.md) section 4). They need `agentbot guest setup` once; without it guests cannot run anything. About once a month
+`agentbot guest bump` moves the pinned gVisor to its newest release (ACCESS.md section 4 has the steps).
 
 ## Setup
 

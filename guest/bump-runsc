@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Moves the gVisor pin in setup.sh (RUNSC_VERSION, RUNSC_SHA512) to the newest release YYYYMMDD.N that has an x86_64
+# build. The checksum is the one published with the release; setup.sh checks the download against it. Meant to run about
+# once a month, then: guest/setup.sh (installs next to the old runtime), npm test, commit. Only ever moves forward.
+#
+#   bump-runsc           rewrite the pin (says so and changes nothing when it is current)
+#   bump-runsc --check   change nothing; exit 0 = current, 10 = a newer release exists (printed), else an error
+set -euo pipefail
+shopt -s inherit_errexit
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+setup=$here/setup.sh
+api=https://storage.googleapis.com/storage/v1/b/gvisor/o
+rel=https://storage.googleapis.com/gvisor/releases/release
+die() { echo "bump-runsc: $*" >&2; exit 1; }
+
+check=0
+case ${1-} in
+  '') ;;
+  --check) check=1 ;;
+  *) die "usage: bump-runsc [--check]" ;;
+esac
+for t in curl jq sed sort; do command -v "$t" >/dev/null || die "$t is missing"; done
+
+current=$(sed -n 's/^RUNSC_VERSION=\([0-9]\{8\}\.[0-9]\+\)$/\1/p' "$setup")
+[[ -n $current ]] || die "no RUNSC_VERSION=YYYYMMDD.N line in $setup"
+
+# Release directories of one year (one page holds 1000, a year has about 700 with the bare YYYYMMDD aliases).
+releases() {
+  local token='' page
+  while :; do
+    page=$(curl -fsS --get "$api" --data-urlencode "prefix=releases/release/$1" --data-urlencode 'delimiter=/' \
+      --data-urlencode 'fields=prefixes,nextPageToken' ${token:+--data-urlencode "pageToken=$token"}) ||
+      die "cannot list gVisor releases ($api)"
+    jq -r '.prefixes[]? | capture("^releases/release/(?<v>[0-9]{8}\\.[0-9]+)/$").v' <<<"$page"
+    token=$(jq -r '.nextPageToken // empty' <<<"$page")
+    [[ -n $token ]] || break
+  done
+}
+year=$(date -u +%Y)
+all=$(releases "$year"; releases $((year - 1))) # not in a pipe: a failed listing must stop us, never read as "current"
+[[ -n $all ]] || die "no releases listed for $year and $((year - 1))"
+mapfile -t newer < <(sort -t. -k1,1n -k2,2n -u <<<"$all" |
+  awk -v cur="$current" -F. 'BEGIN { split(cur, c, ".") } $1 > c[1] || ($1 == c[1] && $2 > c[2])' | tac)
+
+# Newest first; a release without an x86_64 build or with an odd checksum file is skipped.
+latest='' sum=''
+for v in "${newer[@]:0:5}"; do
+  s=$(curl -fsS "$rel/$v/x86_64/gvisor.tar.zstd.sha512" 2>/dev/null | awk 'NR == 1 { print $1 }') || continue
+  [[ $s =~ ^[0-9a-f]{128}$ ]] || continue
+  curl -fsSI -o /dev/null "$rel/$v/x86_64/gvisor.tar.zstd" 2>/dev/null || continue
+  latest=$v sum=$s
+  break
+done
+
+if [[ -z $latest ]]; then
+  echo "runsc $current: current"
+  exit 0
+fi
+notes=https://github.com/google/gvisor/releases/tag/release-$latest
+if ((check)); then
+  echo "runsc $current: newer release $latest ($notes)"
+  exit 10
+fi
+
+sed -i -e "s/^RUNSC_VERSION=.*$/RUNSC_VERSION=$latest/" -e "s/^RUNSC_SHA512=.*$/RUNSC_SHA512=$sum/" "$setup"
+grep -qx "RUNSC_VERSION=$latest" "$setup" && grep -qx "RUNSC_SHA512=$sum" "$setup" || die "could not rewrite the pin in $setup"
+echo "runsc $current → $latest ($notes)"
+echo "next: $here/setup.sh, npm test (the guest box tests must run, not skip), commit"

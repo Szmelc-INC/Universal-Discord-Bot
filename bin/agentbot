@@ -24,7 +24,7 @@ Agent sessions (the same ones you see on Discord)
 Sandboxes
   sbx ls | sbx new [name] [--path DIR [--ro]] | sbx path <id> | sbx shell <id> | sbx run <id> <command...> [--timeout SEC]
   sbx logs <id> <job> [-n N] | sbx net <id> [off|ask|open] | sbx stop <id> | sbx rm <id>
-  guest status | guest setup                      (boxes for other people: gVisor runtime, image, limits)
+  guest status | guest setup | guest bump [--check]   (boxes for other people: gVisor runtime, image, limits)
   guest-exec <id> -- argv...                      (run in a guest box: stdin in, combined output out, same exit code)
 
 Access (who else may use the bots; ACCESS.md has the rules)       alias: acl
@@ -257,13 +257,14 @@ const commands = {
     }
   },
 
-  async guest([sub]) {
-    if (sub === 'setup') {
-      const r = require('node:child_process').spawnSync(path.join(ROOT, 'guest', 'setup.sh'), { stdio: 'inherit' });
+  async guest([sub, ...rest]) {
+    if (sub === 'setup' || sub === 'bump') {
+      const script = path.join(ROOT, 'guest', sub === 'setup' ? 'setup.sh' : 'bump-runsc');
+      const r = require('node:child_process').spawnSync(script, rest, { stdio: 'inherit' });
       process.exitCode = r.status ?? 1;
       return;
     }
-    if (sub !== 'status') die('usage: guest status|setup');
+    if (sub !== 'status') die('usage: guest status|setup|bump [--check]');
     out(await call('guest-status', {}, LONG), s => [
       `runtime  gVisor ${s.runsc}, image ${s.image}: ${s.ready ? 'ready' : s.error}`,
       `slice    ${s.slice.name}: memory ${size(s.slice.memory)} of ${size(s.slice.memoryMax)}, tasks ${s.slice.tasks} of ${s.slice.tasksMax}, CPU limit ${s.slice.cpuPct}%`,
