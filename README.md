@@ -2,6 +2,8 @@
 
 A powerful, modular Discord bot written in Node.js with modern slash commands, dynamic module loading, and extensive management tools.
 
+**Website:** <https://szmelc-inc.github.io/Universal-Discord-Bot/> (branches: `main` Node.js, `python` legacy, `agent` agent framework)
+
 ## Features
 
 - 📦 **Fully modular** — Every feature is a standalone `.js` file in `modules/`

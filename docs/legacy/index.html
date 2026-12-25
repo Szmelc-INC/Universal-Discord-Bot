@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Legacy Python bot: Universal Discord Bot</title>
+<meta name="description" content="The original Python version of Universal Discord Bot, with setup and a map from its prefix commands to the slash commands on main.">
+<meta property="og:title" content="Legacy Python bot: Universal Discord Bot">
+<meta property="og:description" content="The original Python version of Universal Discord Bot, with setup and a map from its prefix commands to the slash commands on main.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://szmelc-inc.github.io/Universal-Discord-Bot/legacy/">
+<meta name="theme-color" content="#0b0b0b">
+<link rel="icon" href="../assets/icon.svg" type="image/svg+xml">
+<link rel="preload" href="../assets/grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" type="module"></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="wrap top">
+  <a class="brand" href="../">Universal Discord Bot</a>
+  <a href="https://github.com/Szmelc-INC/Universal-Discord-Bot/tree/python">GitHub</a>
+</header>
+<nav class="branches" aria-label="Branches">
+  <ul class="wrap">
+    <li><a href="../"><b>main</b><span>Node.js bot</span></a></li>
+    <li><a href="../legacy/" aria-current="page"><b>legacy</b><span>Python bot</span></a></li>
+    <li><a href="../agent/"><b>agent</b><span>Agent framework</span></a></li>
+  </ul>
+</nav>
+
+<main id="content" class="wrap">
+  <section class="hero split">
+    <div>
+      <h1>The original bot, in Python</h1>
+      <p class="lead">Built on discord.py with prefix commands such as <code>!play</code>. One <code>.py</code> file per module, the idea the Node.js version later took over.</p>
+      <div class="actions">
+        <a class="btn primary" href="../">Use main instead</a>
+        <a class="btn" href="#commands">Find a replacement</a>
+      </div>
+    </div>
+    <div class="warn">
+      <p><strong>No longer maintained.</strong> The last commit is from February 2025. For a new server take <a href="../">main</a>, which has nearly every command listed here. The code lives on the <a href="https://github.com/Szmelc-INC/Universal-Discord-Bot/tree/python"><code>python</code></a> branch.</p>
+    </div>
+  </section>
+
+  <section id="commands">
+    <h2>Old commands and their replacements</h2>
+    <p>The prefix is whatever <code>command_prefix</code> says in your config, <code>!</code> by default.</p>
+    <form class="filter" hidden role="search" onsubmit="return false">
+      <input type="search" aria-label="Filter commands" placeholder="Filter, e.g. role or mp3" autocomplete="off">
+    </form>
+    <table class="cmds map">
+      <thead><tr><th scope="col">Python</th><th scope="col">What it does</th><th scope="col">On main</th></tr></thead>
+      <tbody>
+        <tr class="group"><th colspan="3" scope="rowgroup">Admin</th></tr>
+        <tr><td><code>shell</code></td><td>Run a command on the host</td><td><code>/shell</code></td></tr>
+        <tr><td><code>cmd</code></td><td>The restricted version: figlet, toilet, cowsay, fortune, uptime</td><td><code>/shell</code>, which limits non-admins to the same list</td></tr>
+        <tr><td><code>rm</code></td><td>Delete messages by user, channel or time, optionally with a backup</td><td><code>/rm</code></td></tr>
+        <tr><td><code>upload</code></td><td>Post a file from the host</td><td><code>/upload</code></td></tr>
+        <tr><td><code>dm</code></td><td>Send a direct message as the bot</td><td><code>/dm</code></td></tr>
+        <tr><td><code>addrole</code>, <code>removerole</code>, <code>listroles</code></td><td>Manage a member's roles</td><td><code>/role add</code>, <code>remove</code>, <code>list</code></td></tr>
+        <tr><td><code>startpresence</code>, <code>updatepresence</code></td><td>Set the bot's activity</td><td><code>/presence set</code></td></tr>
+        <tr><td><code>stoppresence</code></td><td>Clear it</td><td><code>/presence clear</code></td></tr>
+      </tbody>
+      <tbody>
+        <tr class="group"><th colspan="3" scope="rowgroup">Music and video</th></tr>
+        <tr><td><code>join</code>, <code>leave</code></td><td>Enter or leave your voice channel</td><td><code>/music join</code>, <code>leave</code></td></tr>
+        <tr><td><code>play</code>, <code>search</code></td><td>Queue a song by link or by name</td><td><code>/music play</code></td></tr>
+        <tr><td><code>pause</code>, <code>resume</code>, <code>stop</code>, <code>skip</code>, <code>queue</code></td><td>Control playback</td><td><code>/music</code> with the same names</td></tr>
+        <tr><td><code>yt</code></td><td>Search YouTube</td><td><code>/yt search</code></td></tr>
+        <tr><td><code>mp3</code>, <code>mp4</code></td><td>Download audio or video</td><td><code>/yt mp3</code>, <code>/yt mp4</code> (admins only)</td></tr>
+      </tbody>
+      <tbody>
+        <tr class="group"><th colspan="3" scope="rowgroup">Fun</th></tr>
+        <tr><td><code>game</code></td><td>Tic-tac-toe between two users</td><td><code>/game</code></td></tr>
+        <tr><td><code>coinflip</code>, <code>diceroll</code>, <code>randomstring</code></td><td>Random results</td><td><code>/rng</code></td></tr>
+        <tr><td><code>joke</code></td><td>Tell a joke</td><td><code>/joke</code></td></tr>
+        <tr><td><code>bomba</code>, <code>boner</code></td><td>Quotes from the Polish cartoons</td><td><code>/quote bomba</code>, <code>/quote boner</code></td></tr>
+        <tr><td><code>textemoji</code></td><td>Random text emoji</td><td><code>/quote emoji</code></td></tr>
+        <tr><td><code>losowe</code></td><td>Random meme</td><td><code>/image losowe</code></td></tr>
+        <tr><td><code>cycki</code></td><td>Random NSFW picture</td><td><code>/image cycki</code></td></tr>
+        <tr><td><code>furry</code></td><td>Furry art by search query</td><td>Not ported</td></tr>
+        <tr><td><code>crypto</code></td><td>Cryptocurrency prices</td><td><code>/crypto</code></td></tr>
+        <tr><td><code>anon</code>, <code>anonfile</code></td><td>Post a message or file anonymously</td><td><code>/anon message</code>, <code>/anon file</code></td></tr>
+      </tbody>
+    </table>
+    <p class="empty note" hidden>No command matches. Clear the filter to see all of them.</p>
+  </section>
+
+  <section id="setup" class="split">
+    <div>
+      <h2>Run it anyway</h2>
+      <p>Clone the <code>python</code> branch explicitly, because a plain clone gives you the Node.js bot. Then put your token in <code>config.json</code>.</p>
+      <p>Music and downloads call <code>yt-dlp</code>, which is not in <code>requirements.txt</code>, so install it separately.</p>
+      <p>To choose modules, list them in <code>enabled_modules</code>. An empty list loads all of them. <code>main.py</code> does not read <code>disabled_modules</code>, so that key has no effect.</p>
+    </div>
+    <div>
+      <figure class="code" data-copy>
+        <figcaption>Install and start</figcaption>
+<pre tabindex="0"><code>git clone -b python https://github.com/Szmelc-INC/Universal-Discord-Bot
+cd Universal-Discord-Bot
+python3 -m pip install -r requirements.txt
+python3 main.py MyBot</code></pre>
+      </figure>
+      <figure class="code" data-copy>
+        <figcaption>config.json</figcaption>
+<pre tabindex="0"><code>{
+  "MyBot": {
+    "token": "YOUR_BOT_TOKEN",
+    "command_prefix": "!",
+    "modules_folder": "modules",
+    "enabled_modules": [],
+    "disabled_modules": []
+  }
+}</code></pre>
+      </figure>
+    </div>
+  </section>
+
+  <section id="move">
+    <h2>Moving to main</h2>
+    <dl class="facts">
+      <div><dt>Tokens</dt><dd>They leave <code>config.json</code> and go into <code>.env</code>, a JSON object of bot name to token.</dd></div>
+      <div><dt>Prefix</dt><dd>There is none. Everything is a slash command.</dd></div>
+      <div><dt>Auto-replies</dt><dd><code>misc/responses.txt</code> is still the file that holds keywords and answers.</dd></div>
+      <div><dt>Your modules</dt><dd>They need rewriting in JavaScript. The shape is <a href="../#modules">one file with <code>data</code> and <code>execute</code></a>.</dd></div>
+    </dl>
+  </section>
+</main>
+
+<footer><div class="wrap"><span>Not as good as other bots, but good enough.</span><span>MIT license, <a href="https://github.com/Szmelc-INC">Szmelc.INC</a></span></div></footer>
+</body>
+</html>

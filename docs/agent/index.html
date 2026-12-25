@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent framework: Universal Discord Bot</title>
+<meta name="description" content="Send a Discord DM and an AI agent works on it in its own sandbox on your machine, with live progress, questions as buttons and a full CLI.">
+<meta property="og:title" content="Agent framework: Universal Discord Bot">
+<meta property="og:description" content="Send a Discord DM and an AI agent works on it in its own sandbox on your machine, with live progress, questions as buttons and a full CLI.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://szmelc-inc.github.io/Universal-Discord-Bot/agent/">
+<meta name="theme-color" content="#0b0b0b">
+<link rel="icon" href="../assets/icon.svg" type="image/svg+xml">
+<link rel="preload" href="../assets/grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" type="module"></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="wrap top">
+  <a class="brand" href="../">Universal Discord Bot</a>
+  <a href="https://github.com/Szmelc-INC/Universal-Discord-Bot/tree/agent">GitHub</a>
+</header>
+<nav class="branches" aria-label="Branches">
+  <ul class="wrap">
+    <li><a href="../"><b>main</b><span>Node.js bot</span></a></li>
+    <li><a href="../legacy/"><b>legacy</b><span>Python bot</span></a></li>
+    <li><a href="../agent/" aria-current="page"><b>agent</b><span>Agent framework</span></a></li>
+  </ul>
+</nav>
+
+<main id="content" class="wrap">
+  <section class="hero split">
+    <div>
+      <h1>Send a DM, get an agent working on it</h1>
+      <p class="lead">Each conversation gets its own sandbox on your Linux machine. The agent shows live progress, asks with buttons and answers with a card. Reply to continue.</p>
+      <div class="actions">
+        <a class="btn primary" href="#setup">Set it up</a>
+        <a class="btn" href="#security">What it can and cannot touch</a>
+      </div>
+    </div>
+    <figure class="chat">
+      <figcaption>How a session goes (illustration)</figcaption>
+      <div class="msg" data-i="Y"><b>You</b><div><p><code>cd ~/projects/shop</code></p><p>The checkout tests fail, find out why</p></div></div>
+      <div class="msg bot" data-i="A"><b>Agent</b><div class="card"><p>Two totals are rounded differently. Which one is right?</p><div class="btns"><span>Round per item</span><span>Round the sum</span></div></div></div>
+      <div class="msg" data-i="Y"><b>You</b><div><p>Round the sum</p></div></div>
+      <div class="msg bot" data-i="A"><b>Agent</b><div class="card"><p>Fixed in one file, all tests pass. Nothing is committed, so review it first.</p></div></div>
+    </figure>
+  </section>
+
+  <section id="use">
+    <h2>Using it from Discord</h2>
+    <p>It answers exactly one person, the owner set in <code>config.json</code>. Messages, commands and clicks from anyone else are dropped.</p>
+    <div class="split">
+      <dl class="facts one">
+        <div><dt>Send a DM</dt><dd>Starts a session. Attachments and forwarded messages go along.</dd></div>
+        <div><dt>Reply to a message</dt><dd>Continues that session.</dd></div>
+        <div><dt>Click or reply to a question</dt><dd>Answers the agent.</dd></div>
+        <div><dt>Begin with <code>cd ~/dir</code></dt><dd>Works in that directory on the host.</dd></div>
+      </dl>
+      <dl class="facts one">
+        <div><dt><code>/new</code> <code>/sessions</code> <code>/stop</code></dt><dd>Start with a chosen model, effort and directory; browse; stop everything.</dd></div>
+        <div><dt><code>/run</code></dt><dd>Run bash, Python, Node, Go or C in a sandbox, with no agent involved.</dd></div>
+        <div><dt><code>/sandbox</code></dt><dd>Files, background jobs and network log.</dd></div>
+        <div><dt><code>/config</code> <code>/status</code> <code>/help</code></dt><dd>Settings per bot or for all, usage, and a guide.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section id="models">
+    <h2>Models</h2>
+    <p>Choose per bot, per session or per message. Claude costs your Claude usage. <a href="https://github.com/Szmelc-INC/WrAPI">WRAPI</a> uses free web AIs instead, and everything they read goes to those sites.</p>
+    <dl class="facts">
+      <div><dt>Claude</dt><dd>The list comes from your installed <code>claude</code>, so new models appear by themselves.</dd></div>
+      <div><dt><code>wrapi:auto</code></dt><dd>WRAPI picks the site by measured quality and limits, and works on the sandbox's files.</dd></div>
+      <div><dt><code>wrapi:chain/…</code></dt><dd>Several AIs on one question, such as <code>council</code>, <code>debate</code> or <code>research</code>. They get no files.</dd></div>
+      <div><dt><code>wrapi:chatgpt</code> and others</dt><dd>One particular site.</dd></div>
+    </dl>
+    <p class="note" style="margin-top:1rem">WRAPI models cannot ask with buttons or send cards.</p>
+  </section>
+
+  <section id="security">
+    <h2>What it can and cannot touch</h2>
+    <dl class="facts">
+      <div><dt>Your files</dt><dd>Hidden, apart from a read-only <code>/usr</code> and the session's own folder. Name a host directory and only that one is added.</dd></div>
+      <div><dt>Host directories</dt><dd>An existing top-level <code>.git</code> is read-only and files that look like secrets appear empty. Uncommitted work is not protected, so commit first.</dd></div>
+      <div><dt>Network</dt><dd>One filtering proxy, ports 80 and 443 only, no private addresses. In <code>ask</code> mode an unknown domain sends you a card. Allowed sites can still receive data from the sandbox.</dd></div>
+      <div><dt>Resources</dt><dd>Memory, CPU, process and file size limits per sandbox. There is no disk quota; everything stops below 1.5 GiB free.</dd></div>
+      <div><dt>Settings</dt><dd>Owner, allowlists, tokens and mounts can only be changed on the host, never from Discord.</dd></div>
+      <div><dt>Not covered</dt><dd>Sandboxes share the host's kernel, so a kernel exploit is out of scope.</dd></div>
+    </dl>
+  </section>
+
+  <section id="setup">
+    <div class="split">
+      <div>
+        <h2>Set it up</h2>
+        <p>You need Linux with a systemd user session, Node.js 22.12 or newer, <code>bwrap</code>, <code>socat</code>, and <code>claude</code> already logged in.</p>
+        <p>Before you start it, edit <code>config.json</code>: it ships with the maintainer as <code>ownerId</code>, so put your own user ID there, then set the server allowlist and your bots. The bot tokens go in <code>.env</code>.</p>
+        <p>WRAPI is optional and only needed for its models.</p>
+      </div>
+      <div>
+        <figure class="code" data-copy>
+          <figcaption>Install</figcaption>
+<pre tabindex="0"><code>git clone -b agent https://github.com/Szmelc-INC/Universal-Discord-Bot agent-bot
+cd agent-bot
+npm install --omit=optional
+cp .env.example .env &amp;&amp; chmod 600 .env
+npm test</code></pre>
+        </figure>
+        <figure class="code" data-copy>
+          <figcaption>Start, after editing config.json and .env</figcaption>
+<pre tabindex="0"><code>bin/agentbot start</code></pre>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="cli" class="split">
+    <div>
+      <h2>Drive it from the terminal</h2>
+      <p>The <code>agentbot</code> command talks to the running bot over a local socket, so scripts and other agents can send messages, wait for your reply or open a sandbox. Add <code style="white-space:nowrap">--json</code> for raw output.</p>
+      <p>Every sandbox command is a systemd unit, so <code>systemctl --user status 'agentbot-*'</code> shows what is running.</p>
+      <p><a href="https://github.com/Szmelc-INC/Universal-Discord-Bot/blob/agent/README.md">Full CLI, architecture and socket protocol</a></p>
+    </div>
+    <figure class="code">
+      <figcaption>On the host</figcaption>
+<pre tabindex="0"><code>agentbot send dm "Build finished"
+agentbot wait-reply --timeout 600
+agentbot sbx ls               <i>state, size, jobs</i>
+agentbot sbx shell &lt;id>       <i>a shell inside</i>
+agentbot sbx logs &lt;id> &lt;job>
+agentbot models               <i>everything you can pick</i>
+agentbot reload               <i>new code, no restart</i></code></pre>
+    </figure>
+  </section>
+</main>
+
+<footer><div class="wrap"><span>Not as good as other bots, but good enough.</span><span>MIT license, <a href="https://github.com/Szmelc-INC">Szmelc.INC</a></span></div></footer>
+</body>
+</html>
