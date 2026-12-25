@@ -284,6 +284,7 @@ test('rights are checked again when a waiting run starts, and while it runs', as
   const seen = [];
   const { app, as, surface } = await start(run => new Promise(r => { seen.push({ run, open: () => r({ ok: true, text: 'x' }) }); run.signal.addEventListener('abort', () => r({ ok: false, error: 'aborted', text: '' })); }), { guestConcurrent: 1 });
   const go = who => app.harness.submit({ actor: as(who), surface: surface('agents'), prompt: 'x' });
+  app.access.onChange = null; // as when a rule runs out: nobody announces it
   const first = await go(MATE2);
   const banned = await go(BOB);
   const demoted = await go(MATE);
