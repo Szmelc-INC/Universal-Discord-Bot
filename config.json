@@ -1,11 +1,10 @@
 {
   "ownerId": "818166724641030193",
   "allowedGuilds": [
-    "1510884964382806176"
-  ],
-  "deniedGuilds": [
+    "1510884964382806176",
     "940431029037072416"
   ],
+  "deniedGuilds": [],
   "intents": {
     "messageContent": true
   },
