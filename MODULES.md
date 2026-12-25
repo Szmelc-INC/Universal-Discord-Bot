@@ -14,7 +14,11 @@ To create a new module, run `agentbot new-module <name>`. It writes the template
 module.exports = {
   name: 'example',          // optional; must equal the file name
   description: '...',
-  ownerOnly: true,          // default true: slash command only runs for the owner
+  access: {                 // who besides the owner gets in (ACCESS.md, section 3); not listed = owner only
+    commands: { example: 'chat' },         // capability from src/caps.js per command
+    components: { open: 'chat' },          // per <action> of customId "<module>:<action>:..."
+    events: { messageCreate: true },       // also called for guests; check ctx.actor(message) yourself
+  },
 
   data: new SlashCommandBuilder()...,      // or commands: [builder, ...]
   async execute(interaction, ctx) {},      // required when data/commands is set
@@ -40,8 +44,10 @@ module.exports = {
 are in `src/ui.js`; `ctx.L('English', 'Polski')` picks the interface language.
 
 `ctx` gives the module the following:
-- `bot` (name of the bot this instance runs in; every bot loads its own copy), `L`, `surface(channelId)`;
-- `app`, `harness`, `sessions`, `sandboxes`, `settings`, `models`, `hostPaths` (shared by all bots);
+- `bot` (name of the bot this instance runs in; every bot loads its own copy), `L`;
+- `actor(interactionOrMessage)` (who is asking: ACCESS.md, section 2), `needs(command)`, `surface(channelId, actor)`, `refuse(x, text)` (rate limited);
+- `surface().post(payload, { replyTo, ping, mention })`: `mention` is the one user id whose `<@id>` in the payload may ping;
+- `app`, `access`, `harness`, `sessions`, `sandboxes`, `settings`, `models`, `hostPaths` (shared by all bots);
 - `name`, `client` (getter), `config`, `policy`, `inbox`, `log(...)`, `dataDir`;
 - `core`:
   - `send`, `read`, `react`, `thread`, `resolveTarget`;
@@ -50,8 +56,12 @@ are in `src/ui.js`; `ctx.L('English', 'Polski')` picks the interface language.
 
 Rules:
 - **Never** call `client.on()` directly. Export `events` so reloads cannot leak listeners.
+- Runs with a ready-made instruction: `modules/_lib/task.js` (`start`, `readable`, `quote`, `digest`). Texts of others go into `quoted` or `context`, never into the prompt.
+- `dataDir` is shared by all bots; put `ctx.bot` in file names when each instance keeps its own state.
 - Send only through `ctx.core`. It enforces the guild and user allowlist.
-- Never eval or shell-execute anything that came from Discord on the host. Run it with `ctx.sandboxes.exec()`.
+- Ids in buttons can be forged. Before touching a session or box: `ctx.harness.own(actor, session)` / `ownBox(actor, id)`.
+- What a guest may read when something fails is a `Refusal` (src/policy.js); other errors are only logged.
+- Never eval or shell-execute anything that came from Discord on the host. Run it with `ctx.harness.exec(actor, boxId, { command })`.
 - Never open a file inside a sandbox's working directory directly. Use `ctx.sandboxes.readFile()` and friends.
 
 Reload is transactional:
@@ -66,8 +76,13 @@ Reload is transactional:
 | `reload` | `/reload [module]` | none | Hot-reload modules (owner only). |
 | `help` | `/help [topic]` | `list` | Guide; the command list is generated from the loaded modules. |
 | `session` | `/new`, `/sessions`, `/stop` | none | DMs, replies and mentions into agent sessions; all session buttons. |
+| `ask` | `/ask question [file] [model]` | none | One question; replying to the answer continues it. |
+| `tools` | `/tldr`, `/translate`; message menu: Summarize / explain, Translate, Fact-check, Run code | none | Text tools. Other people's texts are passed as data blocks. |
+| `crew` | `/crew question kind` | none | One question for a WRAPI chain (council, debate, research, …). |
+| `remind` | `/remind me\|list\|cancel` | none | Own reminders, one file per bot in `dataDir`. |
 | `sandbox` | `/run`, `/sandbox` | none | Code runner, file browser, jobs, network mode. |
 | `config` | `/config [key] [value] [scope]` | none | Runtime settings. |
+| `me` | `/me` | none | Own group, rights, limits and usage. |
 | `status` | `/status` | none | Bots, runs, sandboxes, Claude usage. |
 | `docs` | `/docs query [kind]` | `search` | Offline docs: discord.js JSDoc, @discordjs/builders, the Discord REST route list (discord-api-types). |
 | `manage` | `/manage guilds\|channels\|roles\|perms\|create-channel\|create-thread\|embed` | `guilds`, `channels`, `roles`, `perms`, `createChannel`, `createThread`, `embed` | Management basics. All writes are limited to allowlisted guilds. |

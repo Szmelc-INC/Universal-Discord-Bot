@@ -6,8 +6,11 @@ const { SCHEMA, GROUPS } = require('../src/settings');
 const { modelSelects, suggestModels, suggestPaths } = require('./_lib/pickers');
 
 const { text, small, sep, row, button, option, select, card, show, desc, code, clip } = ui;
+const MODEL_KEYS = ['model', 'guestModel'];
+// guestModel only offers what guests may use; settings refuse the rest.
+const offer = (ctx, key) => (key === 'guestModel' ? id => ctx.models.forGuests(id) : undefined);
 const SOURCES = { bot: ['this bot', 'ten bot'], global: ['all bots', 'wszystkie boty'], 'config.json': ['config.json', 'config.json'], default: ['default', 'domyślne'] };
-const TITLES = { agent: ['Agent', 'Agent'], tools: ['Tools', 'Narzędzia'], sandbox: ['Sandbox', 'Sandbox'], ui: ['Interface', 'Interfejs'] };
+const TITLES = { agent: ['Agent', 'Agent'], guests: ['Guests', 'Goście'], tools: ['Tools', 'Narzędzia'], sandbox: ['Sandbox', 'Sandbox'], ui: ['Interface', 'Interfejs'] };
 const format = v => (Array.isArray(v) ? (v.length ? v.join(', ') : '—') : typeof v === 'boolean' ? (v ? 'on' : 'off') : v === '' ? '—' : String(v));
 const colorOf = ctx => ctx.settings.get('accentColor', { bot: ctx.bot });
 const scopeOf = (ctx, scope) => (scope === 'global' ? 'global' : ctx.bot);
@@ -37,7 +40,7 @@ function detail(ctx, key, scope) {
     text(`### ${key}\n${L(s.en, s.pl)}`),
     text(`${L('Now', 'Teraz')}: ${ui.fence(clip(format(cur), 1500))}`),
     small(`${L('Source', 'Źródło')}: ${L(...SOURCES[ctx.settings.source(key, ctx.bot)])} · ${L('default', 'domyślnie')}: ${code(format(s.def), 200)}${s.type === 'int' ? ` · ${s.min}–${s.max}` : ''}`),
-    ...(key === 'model' ? modelSelects(ctx, `config:v:${key}:${scope}`, cur) : []),
+    ...(MODEL_KEYS.includes(key) ? modelSelects(ctx, `config:v:${key}:${scope}`, cur, offer(ctx, key)) : []),
     opts && select(`config:v:${key}:${scope}`, L('Choose…', 'Wybierz…'), opts.map(o => option(o, o, undefined, { default: o === format(cur) }))),
     row(
       s.type !== 'bool' && !s.choices && button(L('Edit', 'Edytuj'), `config:e:${key}:${scope}`, 'primary'),
@@ -89,7 +92,7 @@ module.exports = {
     if (f.name === 'value') {
       const key = i.options.getString('key');
       const s = SCHEMA[key];
-      if (key === 'model') return i.respond(suggestModels(ctx, f.value));
+      if (MODEL_KEYS.includes(key)) return i.respond(suggestModels(ctx, f.value, offer(ctx, key)));
       if (key === 'hostPath') return i.respond(suggestPaths(ctx, f.value));
       return i.respond((s?.type === 'bool' ? ['on', 'off'] : s?.choices || []).concat(s ? ['reset'] : []).filter(v => v.includes(q)).map(v => ({ name: v, value: v })));
     }

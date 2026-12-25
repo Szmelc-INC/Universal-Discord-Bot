@@ -1,7 +1,9 @@
 'use strict';
-// The agent harness: turns owner messages into runs, runs into live cards, and
+// The agent harness: turns messages into runs, runs into live cards, and
 // button clicks back into answers. Discord-agnostic: it only knows "surfaces"
-// ({ bot, channelId, post(payload, {replyTo, ping}) => id, edit(id, payload) }).
+// ({ bot, channelId, post(payload, {replyTo, ping}) => id, edit(id, payload) })
+// and actors (ACCESS.md, section 2). Whoever is not the owner is a guest: own
+// queue, own limits, own box, and nothing of anybody else.
 const path = require('node:path');
 const ui = require('./ui');
 const cards = require('./cards');
@@ -9,26 +11,40 @@ const { newId } = require('./store');
 const { systemPrompt } = require('./agent');
 const { engineOf } = require('./models');
 const { tilde } = require('./hostpath');
+const { GROUPS } = require('./caps');
+const { Refusal } = require('./policy');
+const { standing, wrap, author, line, short } = require('./provenance');
 
 const { clip, oneLine, code, plain, lang } = ui;
 const ASK_MS = 30 * 60e3;
 const NET_ASK_MS = 10 * 60e3;
-const MAX_ATTACHMENT = 25 << 20;
+const MB = 1 << 20;
+const MAX_ATTACHMENT = 25 * MB;
+const HOUR = 3600e3;
+const WAITING_EACH = 3; // runs a guest may have in line besides the running ones
+const WAITING_ALL = 20; // the same for all guests together
+const LEGACY = { id: 'owner', name: 'owner', group: 'owner', owner: true }; // author of turns from before guests
+const fromOf = t => t.from || LEGACY;
+const DEFAULT_MODEL = 'wrapi:auto'; // for guests, when nothing else is allowed
+const KNOWN = new Set(['aborted', 'max_turns', 'timeout']); // error codes cards.js has words for
 const CDN = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
 
-async function download(att) {
+async function download(att, max = MAX_ATTACHMENT) {
   const u = new URL(att.url);
   if (u.protocol !== 'https:' || !CDN.has(u.hostname)) throw new Error('not a Discord attachment');
-  if (att.size > MAX_ATTACHMENT) throw new Error('larger than 25 MB');
+  if (!(att.size <= max)) throw new Error(`larger than ${Math.floor(max / MB)} MB`);
   const r = await fetch(u, { redirect: 'error', signal: AbortSignal.timeout(60e3) });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return Buffer.from(await r.arrayBuffer());
+  const data = Buffer.from(await r.arrayBuffer());
+  if (data.length > max) throw new Error(`larger than ${Math.floor(max / MB)} MB`);
+  return data;
 }
 
 // Short summary of earlier turns, newest first until the budget is used up.
 // Built without a model call, so a continued session costs a few thousand
-// tokens instead of re-caching the whole transcript.
-function handoff(s, { maxChars, tree = [], recall = true }) {
+// tokens instead of re-caching the whole transcript. `tag` is the block id of
+// provenance.wrap(): it marks which headings are ours.
+function handoff(s, { maxChars, tree = [], recall = true }, tag = '') {
   const past = s.turns.filter(t => t.status !== 'queued' && t.status !== 'running');
   if (!past.length) return '';
   const cut = (x, n) => { x = String(x || '').trim(); return x.length <= n ? x : `${x.slice(0, n * 0.6)}\n[...]\n${x.slice(-n * 0.4)}`; };
@@ -38,21 +54,24 @@ function handoff(s, { maxChars, tree = [], recall = true }) {
   for (let i = past.length - 1; i >= 0 && left > 200; i--) {
     const t = past[i];
     const newest = i === past.length - 1;
-    const block = `## Turn ${t.n}\nOwner: ${cut(t.user, Math.min(left / 3, newest ? 2000 : 600))}\nYou (${t.status}): ${cut(t.answer || t.error, Math.min(left * 0.6, newest ? 4000 : 1200))}`;
+    const block = `## Turn ${t.n} ${tag} from ${line(short(fromOf(t)))}\n${cut(t.user, Math.min(left / 3, newest ? 2000 : 600))}\n## You ${tag} (${t.status})\n${cut(t.answer || t.error, Math.min(left * 0.6, newest ? 4000 : 1200))}`;
     left -= block.length;
     out.unshift(block);
   }
   const skipped = past.length - out.length;
-  return `<handoff>\nYou are continuing session ${s.id}. Your context was cleared on purpose to save tokens; this is a shortened record.${skipped ? ` ${skipped} older turn(s) are left out.` : ''}${recall ? ' The history tool returns the full text of any turn.' : ''}\n\n${out.join('\n\n')}\n\n${clip(files, maxChars / 4)}\n</handoff>\n\n`;
+  return `You are continuing session ${s.id}. Your context was cleared on purpose to save tokens; this is a shortened record.${skipped ? ` ${skipped} older turn(s) are left out.` : ''}${recall ? ' The history tool returns the full text of any turn.' : ''}\n\n${out.join('\n\n')}\n\n${clip(files, maxChars / 4)}`;
 }
 
 class Harness {
   // engines: { claude(run), wrapi(run) }, same contract (see agent.js)
-  constructor({ settings, sessions, sandboxes, engines, models, hostPaths, budget = async () => null, log = () => {}, tickMs = 500 }) {
-    Object.assign(this, { settings, sessions, sandboxes, engines, models, hostPaths, budget, log, tickMs });
+  constructor({ settings, sessions, sandboxes, access, ownerId, homeGuild = null, engines, models, hostPaths, budget = async () => null, log = () => {}, tickMs = 500 }) {
+    Object.assign(this, { settings, sessions, sandboxes, access, ownerId, homeGuild, engines, models, hostPaths, budget, log, tickMs });
     this.queue = [];
     this.running = new Map(); // session id -> run
     this.pending = new Map(); // pid -> waiting question/approval
+    this.tickets = new Set(); // guests' runs from admission to the end: { id, actor, ctl, direct }
+    this.seen = new Map();    // guest -> actor of their last run
+    this.guestStarts = [];    // when guests' runs of the last hour were admitted
     this.surfaceFor = async () => { throw new Error('no Discord connection'); }; // (bot, channelId|null) => surface
     sandboxes.onAsk = (meta, host) => this._askNetwork(meta, host);
   }
@@ -64,42 +83,193 @@ class Harness {
     return { L: this.L(s.bot), color: g('accentColor'), danger: g('dangerColor'), muted: g('mutedColor'), maxCards: g('maxCards'), showActivity: g('showActivity') };
   }
 
+  // ---- whose is what --------------------------------------------------------
+
+  _no(bot, en, pl) { throw new Refusal(this.L(bot)(en, pl)); }
+  isGuest(s) { return !!s.ownerId && s.ownerId !== this.ownerId; }
+  // Runs here get the guest environment: a guest's session, or the owner's in a guest's box.
+  _sealed(s) { return this.isGuest(s) || (this.sandboxes.has(s.sandboxId) && !!this.sandboxes.meta(s.sandboxId).owner); }
+
+  // The session, if it is the actor's. The same words for "gone" and "not yours":
+  // ids can be guessed, so the answer must not tell which ones exist.
+  own(actor, session) {
+    const s = typeof session === 'string' ? this.sessions.get(session) : session;
+    if (s && actor && (actor.owner || (s.ownerId === actor.id && s.bot === actor.bot))) return s;
+    return this._no(actor?.bot, 'This session no longer exists or is not yours.', 'Ta sesja już nie istnieje albo nie jest Twoja.');
+  }
+
+  ownBox(actor, id) {
+    if (actor && this.sandboxes.has(id)) {
+      const m = this.sandboxes.meta(id);
+      if (actor.owner || (m.owner && m.owner === actor.id)) return m;
+    }
+    return this._no(actor?.bot, 'This sandbox no longer exists or is not yours.', 'Ten sandbox już nie istnieje albo nie jest Twój.');
+  }
+
+  // Someone else's session: the owner always, others only if a guest shared it.
+  mayContinue(actor, s) {
+    return actor.owner || (s.bot === actor.bot && (s.ownerId === actor.id || (this.isGuest(s) && s.shared === true && actor.can('sessions.join'))));
+  }
+
+  share(actor, id, on) {
+    const s = this.own(actor, id);
+    if (!this.isGuest(s)) this._no(s.bot, 'Sessions of the owner cannot be shared.', 'Sesji właściciela nie można udostępniać.');
+    s.shared = !!on;
+    this.sessions.save(s);
+    return s;
+  }
+
+  // Typed, picked or stored: guests only get what is on the allowlist for them
+  // (models.forGuests) and covered by their rights.
+  mayModel(actor, id) {
+    if (actor.owner || id === DEFAULT_MODEL) return true;
+    if (engineOf(id) === 'claude') return actor.can('models.claude');
+    return this.models.forGuests(id) && actor.can(id.startsWith('wrapi:chain/') ? 'models.crew' : 'models.pick');
+  }
+
+  // Guests: their choice while they may choose, else guestModel, which config.json
+  // or an older catalog may have set to something that is not for them.
+  _model(actor, s) {
+    if (actor.owner) return this.opt('model', s);
+    if (s.overrides.model && this.mayModel(actor, s.overrides.model)) return s.overrides.model;
+    const m = this.settings.get('guestModel', { bot: s.bot });
+    return this.models.forGuests(m) || (engineOf(m) === 'claude' && actor.can('models.claude')) ? m : DEFAULT_MODEL;
+  }
+
+  profile(actor) {
+    const { memoryMb, cpuPct, tasksMax, diskMb, execTimeoutSec } = actor.owner ? GROUPS.szmelc.limits : actor.limits; // the owner has no limits, a box needs some
+    return { write: actor.can('sandbox.write'), net: actor.can('sandbox.net'), jobs: actor.can('jobs'), memoryMb, cpuPct, tasksMax, diskMb, execTimeoutSec };
+  }
+
+  // A box for a guest: a new one, or at the limit the one unused for longest.
+  async guestBox(actor, name, { reuse = false } = {}) {
+    const mine = this.sandboxes.list({ owner: actor.id });
+    const busy = id => [...this.running.values()].some(r => r.s.sandboxId === id);
+    const byAge = [...mine].sort((a, b) => busy(a.id) - busy(b.id) || a.lastUsedAt.localeCompare(b.lastUsedAt));
+    const old = (reuse && mine.find(b => b.name === name)) || (mine.length >= actor.limits.boxes && byAge[0]);
+    if (!old) return this.sandboxes.createGuest({ name, bot: actor.bot, owner: actor.id, profile: this.profile(actor) });
+    await this.sandboxes.configure(old.id, this.profile(actor));
+    return old;
+  }
+
+  // The same person as they stand now. Rights may have changed since the click.
+  _fresh({ id, name, display, bot, via, place }) { return this.access.actor({ userId: id, name, display, bot, via, ...place }); }
+
+  _still({ id, bot, place: { guildId, channelId, parentId } }) { return this.access.decide({ userId: id, bot, guildId, channelId, parentId }, 'chat').allow === true; }
+
   // ---- entry points -------------------------------------------------------
+
+  // Everything about a request of a guest that can be judged without counting
+  // or doing anything. Throws a Refusal with the reason.
+  vet(actor, { prompt = '', files = [], sessionId, sandboxId, overrides = {}, hostPath, hostAccess } = {}) {
+    if (!actor) throw new Error('a run needs an actor');
+    if (actor.owner) return;
+    const no = (en, pl) => this._no(actor.bot, en, pl);
+    const { limits } = actor;
+    if (!actor.can('chat')) no('You cannot use this bot here.', 'Nie możesz tu używać tego bota.');
+    if (hostPath || hostAccess) no('Only the owner can work on host directories.', 'Tylko właściciel może pracować na katalogach hosta.');
+    if (prompt.length > limits.promptChars) no(`Too long: ${prompt.length} characters, your limit is ${limits.promptChars}.`, `Za długie: ${prompt.length} znaków, Twój limit to ${limits.promptChars}.`);
+    if (files.length) {
+      if (!actor.can('files')) no('You cannot attach files.', 'Nie możesz dołączać plików.');
+      if (!(files.reduce((n, f) => n + (f.data ? f.data.length : f.size), 0) <= limits.filesMb * MB)) no(`Attachments are too large; your limit is ${limits.filesMb} MB.`, `Za duże załączniki; Twój limit to ${limits.filesMb} MB.`);
+    }
+    if (Object.keys(overrides).some(k => k !== 'model' && k !== 'effort')) no('Only the owner can set this.', 'Tylko właściciel może to ustawić.');
+    if (overrides.model && !this.mayModel(actor, overrides.model)) no('You cannot choose this model.', 'Nie możesz wybrać tego modelu.');
+    if (sessionId) {
+      const s = this.sessions.get(sessionId);
+      if (!s || !this.mayContinue(actor, s)) no('You cannot continue this session. Start your own: write a new message.', 'Nie możesz kontynuować tej sesji. Zacznij własną: napisz nową wiadomość.');
+    } else if (sandboxId) this.ownBox(actor, sandboxId);
+  }
+
+  // Is there room for one more run of this guest? Without counting it, so that a
+  // panel can say no before it posts anything.
+  room(actor, direct = false) {
+    if (actor.owner) return;
+    const no = (en, pl) => this._no(actor.bot, en, pl);
+    const { limits } = actor;
+    const mine = [...this.tickets].filter(t => t.id === actor.id).length;
+    const places = this.settings.get('guestConcurrent');
+    if (direct ? mine >= limits.concurrent || this._guestsRunning() >= places : mine >= limits.concurrent + WAITING_EACH || this.tickets.size >= places + WAITING_ALL) {
+      no('Too many runs at once. Wait for one to finish.', 'Za dużo przebiegów naraz. Poczekaj, aż któryś się skończy.');
+    }
+    this.guestStarts = this.guestStarts.filter(t => t > Date.now() - HOUR);
+    if (this.guestStarts.length >= this.settings.get('guestRunsPerHour')) no('All guests together have used up this hour. Try again later.', 'Goście łącznie wykorzystali tę godzinę. Spróbuj później.');
+    const used = this.access.usage?.(actor.id) || {};
+    if (['runsPerHour', 'runsPerDay'].some(k => used[k] >= limits[k])) no('Your runs are used up. /me shows your limits.', 'Twoje przebiegi się skończyły. /me pokazuje limity.');
+  }
+
+  // Counts a run of a guest and holds a place for it until the ticket is torn up.
+  _admit(actor, direct = false) {
+    if (actor.owner) return null;
+    this.room(actor, direct);
+    const r = this.access.take(actor);
+    if (r?.ok !== true) this._no(actor.bot, 'Your runs are used up. /me shows your limits.', 'Twoje przebiegi się skończyły. /me pokazuje limity.');
+    this.guestStarts.push(Date.now());
+    this.seen.set(actor.id, actor);
+    const ticket = { id: actor.id, actor, direct, ctl: new AbortController() };
+    this.tickets.add(ticket);
+    return ticket;
+  }
+
+  _guestsRunning(id) {
+    const mine = x => !id || x === id;
+    return [...this.running.values()].filter(r => r.guest && mine(r.actor.id)).length + [...this.tickets].filter(t => t.direct && mine(t.id)).length;
+  }
 
   // Starts a session, or a new turn when sessionId is given. Resolves as soon
   // as the live card is up; run.done resolves with the finished turn.
-  async submit({ surface, prompt, files = [], sessionId, turnRef, sandboxId, quoted, replyTo, overrides = {}, notes = [], hostPath, hostAccess }) {
+  // from: who wrote the text, when that is not the actor (retry). context: async
+  // () => channel background, asked for only once the run is admitted.
+  async submit({ actor, prompt, files = [], ...rest }) {
     prompt = String(prompt || '').trim();
     if (!prompt && !files.length) throw new Error('empty prompt');
     if (!prompt) prompt = 'Look at the attached files.';
+    this.vet(actor, { ...rest, prompt, files });
+    if (!actor.owner && rest.surface.bot !== actor.bot) throw new Error('actor and surface belong to different bots');
+    const ticket = this._admit(actor);
+    try { return await this._submit({ ...rest, actor, prompt, files, ticket }); }
+    catch (e) { this.tickets.delete(ticket); throw e; }
+  }
+
+  async _submit({ actor, ticket, from, surface, prompt, files, sessionId, turnRef, sandboxId, quoted, context, replyTo, overrides = {}, notes = [], hostPath, hostAccess }) {
     let s = null;
     if (sessionId) {
       s = this.sessions.get(sessionId);
       if (!s) throw new Error(`no session ${sessionId}`);
-      Object.assign(s.overrides, overrides);
-      if (!this.sandboxes.has(s.sandboxId)) s.sandboxId = this.sandboxes.create({ bot: s.bot, name: clip(s.title, 48) }).id;
+      if (actor.owner || s.ownerId === actor.id) Object.assign(s.overrides, overrides);
+      if (!this.sandboxes.has(s.sandboxId)) s.sandboxId = (await this._newBox(actor, s)).id;
     } else {
       if (sandboxId) this.sandboxes.meta(sandboxId);
-      const box = sandboxId || this.sandboxes.create({ bot: surface.bot, name: clip(oneLine(prompt), 48), host: this._where(surface.bot, hostPath, hostAccess) }).id;
-      s = this.sessions.create({ bot: surface.bot, sandboxId: box, channelId: surface.channelId, title: clip(oneLine(prompt), 80), overrides });
+      const name = clip(oneLine(prompt), 48);
+      const box = sandboxId || (await (actor.owner ? this.sandboxes.create({ bot: surface.bot, name, host: this._where(surface.bot, hostPath, hostAccess) }) : this.guestBox(actor, name))).id;
+      s = this.sessions.create({ bot: surface.bot, ownerId: actor.id, group: actor.group, sandboxId: box, channelId: surface.channelId, title: clip(oneLine(prompt), 80), overrides });
     }
 
     notes = [...notes];
+    const { inbox } = this.sandboxes.inside(s.sandboxId);
+    let left = actor.owner ? Infinity : actor.limits.filesMb * MB;
     for (const f of files.slice(0, 10)) {
-      try { notes.push(`- ${this.sandboxes.addInbox(s.sandboxId, f.name, f.data || await download(f))}`); }
-      catch (e) { notes.push(`- ${f.name}: could not be fetched (${e.message})`); }
+      try {
+        const data = f.data || await download(f, Math.min(MAX_ATTACHMENT, left));
+        left -= data.length;
+        notes.push(`- ${path.join(inbox, path.basename(await this.sandboxes.addInbox(s.sandboxId, f.name, data)))}`);
+      } catch (e) {
+        this.log(`[harness] ${s.id}: attachment: ${e.message}`);
+        notes.push(`- ${line(clip(f.name, 80))}: could not be fetched${actor.owner ? ` (${e.message})` : ''}`);
+      }
     }
+    if (typeof quoted === 'string') quoted = { text: quoted };
     const turn = {
-      n: s.turns.length + 1, user: prompt, status: 'queued', at: new Date().toISOString(), answer: '', error: null, ms: 0, tools: 0, usage: null, mode: 'new', model: null,
-      ...(quoted && { quoted: clip(quoted, 3000) }), ...(turnRef && turnRef < s.turns.length && { turnRef }), ...(notes.length && { files: notes }),
+      n: s.turns.length + 1, user: prompt, from: from || author(actor), status: 'queued', at: new Date().toISOString(), answer: '', error: null, ms: 0, tools: 0, usage: null, mode: 'new', model: null,
+      ...(quoted?.text && { quoted: { at: quoted.at, from: quoted.from && { id: quoted.from.id, name: quoted.from.name, display: quoted.from.display, group: quoted.from.group }, text: clip(quoted.text, actor.owner ? 3000 : Math.min(3000, actor.limits.promptChars)) } }), ...(turnRef && turnRef < s.turns.length && { turnRef }), ...(notes.length && { files: notes }),
     };
     s.turns.push(turn);
     s.status = 'queued';
     this.sessions.save(s);
 
     const run = {
-      s, turn, surface, replyTo, ctl: new AbortController(), dirty: false, waiting: 0,
-      model: this.opt('model', s), effort: this.opt('effort', s),
+      s, turn, surface, replyTo, actor, guest: !actor.owner, ticket, context: await context?.(), ctl: new AbortController(), dirty: false, waiting: 0,
+      model: this._model(actor, s), effort: this.opt('effort', s),
       live: { phase: 'queued', at: Date.now(), text: '', tools: [], model: null },
     };
     run.done = new Promise(r => { run.finish = r; });
@@ -109,6 +279,15 @@ class Harness {
     this.queue.push(run);
     this._pump();
     return run;
+  }
+
+  // The box of a session is gone: an empty one of the same kind, for the same person.
+  _newBox(actor, s) {
+    const name = clip(s.title, 48);
+    if (!this.isGuest(s)) return this.sandboxes.create({ bot: s.bot, name });
+    if (actor.id === s.ownerId) return this.guestBox(actor, name);
+    const { name: user, display, via = 'message', place } = s.turns.find(t => t.from?.id === s.ownerId)?.from || {};
+    return this.guestBox(this._fresh({ id: s.ownerId, name: user, display, bot: s.bot, via, place }), name);
   }
 
   // Host directory for a new session: asked for, else the setting, else none.
@@ -121,17 +300,33 @@ class Harness {
 
   link(run, id) { if (id) this.sessions.link(id, run.s.id, run.turn.n); }
 
-  retry(sessionId, surface, replyTo) {
-    const s = this.sessions.get(sessionId);
-    const last = s?.turns.at(-1);
+  // Asks the last turn again. Its text keeps its author: the owner retrying a
+  // guest's run does not turn the guest's words into the owner's.
+  async retry(actor, sessionId, surface, replyTo) {
+    const s = this.own(actor, sessionId);
+    const last = s.turns.at(-1);
     if (!last) throw new Error('nothing to retry');
-    return this.submit({ surface, sessionId, prompt: last.user, quoted: last.quoted, notes: last.files, replyTo });
+    const from = fromOf(last);
+    const same = from.id === actor.id || (from === LEGACY && actor.owner);
+    return this.submit({ actor, from: same ? undefined : from, surface, sessionId: s.id, prompt: last.user, quoted: last.quoted, notes: last.files, replyTo });
   }
 
-  stop(sessionId) {
+  // A command outside of an agent run (/run). For guests it counts like a run.
+  async exec(actor, id, { signal, ...opts }) {
+    this.ownBox(actor, id);
+    if (actor.owner) return this.sandboxes.exec(id, { ...opts, signal });
+    if (!actor.can('run')) this._no(actor.bot, 'You cannot run code here.', 'Nie możesz tu uruchamiać kodu.');
+    const ticket = this._admit(actor, true);
+    try {
+      await this.sandboxes.configure(id, this.profile(actor));
+      return await this.sandboxes.exec(id, { ...opts, timeoutSec: actor.limits.execTimeoutSec, signal: signal ? AbortSignal.any([signal, ticket.ctl.signal]) : ticket.ctl.signal });
+    } finally { this.tickets.delete(ticket); this._pump(); }
+  }
+
+  _stop(match) {
     let n = 0;
     for (const run of [...this.queue, ...this.running.values()]) {
-      if (sessionId && run.s.id !== sessionId) continue;
+      if (!match(run)) continue;
       n++;
       run.live.phase = 'stopping';
       run.dirty = true;
@@ -144,44 +339,108 @@ class Harness {
     return n;
   }
 
-  async remove(sessionId, { sandbox = false } = {}) {
-    const s = this.sessions.get(sessionId);
-    if (!s) throw new Error(`no session ${sessionId}`);
-    const run = this.running.get(sessionId);
-    this.stop(sessionId);
+  // The owner stops anything; a guest their own runs and other guests' runs in
+  // their session, never the owner's.
+  stop(actor, sessionId) {
+    if (!actor) throw new Error('stop needs an actor');
+    const n = this._stop(r => (!sessionId || r.s.id === sessionId) && (actor.owner || r.actor.id === actor.id || (r.guest && r.s.ownerId === actor.id)));
+    if (!n && sessionId) this.own(actor, sessionId);
+    return n;
+  }
+
+  // Panic and bans: ends runs, direct commands and boxes of all guests or of one.
+  async stopGuests(userId) {
+    const hit = id => !!id && id !== this.ownerId && (!userId || id === userId);
+    const direct = [...this.tickets].filter(t => t.direct && hit(t.id));
+    for (const t of direct) t.ctl.abort();
+    const n = this._stop(r => r.guest && hit(r.actor.id)) + direct.length;
+    await Promise.allSettled(this.sandboxes.list().filter(b => hit(b.owner)).map(b => this.sandboxes.stop(b.id)));
+    return n;
+  }
+
+  // After a change of rights, and every minute for those that ran out: ends what
+  // belongs to people who may not talk to the bot any more. A run is judged where
+  // it was started; a box, which may have jobs, goes when its owner has no place left.
+  async enforce() {
+    this._stop(r => r.guest && !this._still(r.actor));
+    for (const t of this.tickets) if (t.direct && !this._still(t.actor)) t.ctl.abort();
+    const known = new Map(); // guest -> where they have used the bot from
+    const add = a => { if (a?.place && a.id !== this.ownerId) known.set(a.id, [...(known.get(a.id) || []), a]); };
+    for (const s of this.sessions.list({ limit: Infinity, filter: x => this.isGuest(x) })) for (const t of s.turns) add(t.from);
+    for (const a of this.seen.values()) add(a);
+    const holders = new Map(this.sandboxes.list().filter(b => b.owner && b.running).map(b => [b.owner, b.bot]));
+    const lost = [...holders].filter(([id, bot]) => !(known.get(id) || [{ id, bot, place: { guildId: this.homeGuild } }]).some(a => this._still(a))).map(([id]) => id);
+    await Promise.all(lost.map(id => this.stopGuests(id)));
+    return lost;
+  }
+
+  async remove(actor, sessionId, { sandbox = false } = {}) { await this._remove(this.own(actor, sessionId), sandbox); }
+
+  async _remove(s, sandbox) {
+    const run = this.running.get(s.id);
+    this._stop(r => r.s === s);
     await run?.done;
-    this.sessions.remove(sessionId);
+    this.sessions.remove(s.id);
     if (sandbox && this.sandboxes.has(s.sandboxId) && !this.sessions.list({ limit: Infinity }).some(o => o.sandboxId === s.sandboxId)) await this.sandboxes.remove(s.sandboxId);
+  }
+
+  // Guests' sessions and boxes nobody has used for keepDays.
+  async sweepGuests(now = Date.now()) {
+    const old = (userId, at) => now - Date.parse(at) > this.access.limits(userId).keepDays * 24 * HOUR;
+    const busy = s => this.running.has(s.id) || this.queue.some(r => r.s === s);
+    for (const s of this.sessions.list({ limit: Infinity, filter: x => this.isGuest(x) })) if (!busy(s) && old(s.ownerId, s.updatedAt)) await this._remove(s, false);
+    const used = new Set(this.sessions.list({ limit: Infinity }).map(s => s.sandboxId));
+    for (const b of this.sandboxes.list()) {
+      if (b.owner && !used.has(b.id) && old(b.owner, b.lastUsedAt)) await Promise.resolve(this.sandboxes.remove(b.id)).catch(e => this.log(`[harness] sweep ${b.id}: ${e.message}`));
+    }
   }
 
   transcript(s) {
     return [`# ${s.title}`, `Session ${s.id} · bot ${s.bot} · sandbox ${s.sandboxId} · ${s.createdAt}`,
-      ...s.turns.map(t => `\n## ${t.n}. ${t.at}\n\n**Owner:**\n\n${t.user}\n\n**${s.bot}** (${t.status}${t.model ? `, ${t.model}` : ''}):\n\n${t.answer || t.error || ''}`)].join('\n');
+      ...s.turns.map(t => `\n## ${t.n}. ${t.at}\n\n**${plain(fromOf(t).name)}** (${fromOf(t).group}, ${fromOf(t).id}):\n\n${t.user}\n\n**${s.bot}** (${t.status}${t.model ? `, ${t.model}` : ''}):\n\n${t.answer || t.error || ''}`)].join('\n');
   }
 
   history(s, n) {
-    if (!n) return s.turns.map(t => `${t.n}. [${t.status}] ${clip(oneLine(t.user), 100)}`).join('\n') || '(no turns)';
+    const who = t => line(short(fromOf(t)));
+    if (!n) return s.turns.map(t => `${t.n}. [${t.status}] ${who(t)} ${clip(oneLine(t.user), 100)}`).join('\n') || '(no turns)';
     const t = s.turns[n - 1];
     if (!t) throw new Error(`no turn ${n}`);
-    return `Owner:\n${t.user}\n\nYou (${t.status}):\n${t.answer || t.error || ''}`;
+    return `From ${who(t)}:\n${t.user}\n\nYou (${t.status}):\n${t.answer || t.error || ''}`;
   }
 
   // ---- running --------------------------------------------------------------
 
+  // The owner's runs and those of guests have separate places: neither can take the other's.
+  _next(guest) {
+    if (guest ? this._guestsRunning() >= this.settings.get('guestConcurrent') : [...this.running.values()].filter(r => !r.guest).length >= this.settings.get('maxConcurrent')) return null;
+    const i = this.queue.findIndex(r => r.guest === guest && !this.running.has(r.s.id) && (!guest || this._guestsRunning(r.actor.id) < r.actor.limits.concurrent));
+    return i < 0 ? null : this.queue.splice(i, 1)[0];
+  }
+
   _pump() {
-    while (!this.closing && this.running.size < this.settings.get('maxConcurrent')) {
-      const i = this.queue.findIndex(r => !this.running.has(r.s.id));
-      if (i < 0) return;
-      const [run] = this.queue.splice(i, 1);
+    while (!this.closing) {
+      const run = this._next(false) || this._next(true);
+      if (!run) return;
       this.running.set(run.s.id, run);
-      this._execute(run).catch(e => { this.log(`[harness] ${run.s.id}: ${e.stack}`); return { ok: false, error: e.message, text: '' }; })
+      this._execute(run).catch(e => { this.log(`[harness] ${run.s.id}: ${e.stack}`); return { ok: false, error: e.message, public: e.code === 'EREFUSED', text: '' }; })
         .then(res => this._finish(run, res));
     }
+  }
+
+  // A run may have waited in line for a while: ask again who this is and what they may do.
+  async _recheck(run) {
+    const { s, turn } = run;
+    run.actor = this._fresh(run.actor);
+    this.vet(run.actor, { prompt: turn.user, sessionId: s.id });
+    if (turn.files && !run.actor.can('files')) this._no(s.bot, 'You cannot attach files.', 'Nie możesz dołączać plików.');
+    run.model = this._model(run.actor, s);
+    await this.sandboxes.configure(s.sandboxId, this.profile(run.actor));
   }
 
   _mode(s) {
     const prev = s.turns.at(-2);
     if (!prev) return 'new';
+    if (this._sealed(s)) return 'clear'; // these transcripts are never written
     const mode = this.opt('continueMode', s);
     // Only a Claude transcript that includes the previous turn can be resumed.
     if (mode === 'clear' || !s.sdkSessionId || prev.engine !== 'claude' || engineOf(this.opt('model', s)) !== 'claude') return 'clear';
@@ -193,9 +452,14 @@ class Harness {
   async _execute(run) {
     const { s, turn } = run;
     const L = this.L(s.bot);
+    if (run.guest) await this._recheck(run);
     const engine = engineOf(run.model);
     turn.engine = engine;
-    const host = this.sandboxes.host(s.sandboxId);
+    const sealed = this._sealed(s);
+    const box = this.sandboxes.meta(s.sandboxId);
+    const host = sealed ? null : this.sandboxes.host(s.sandboxId);
+    const { limits } = run.actor;
+    const timeoutMin = run.guest ? limits.runTimeoutMin : this.opt('runTimeoutMin', s);
     if (engine === 'wrapi' && host && !run.model.startsWith('wrapi:chain/') && !this.sandboxes.meta(s.sandboxId).webOk) {
       const go = await this._approve(run, L('Send this directory to web AIs?', 'Wysyłać ten katalog do webowych AI?'),
         `${code(tilde(host.path), 200)}\n${L('WRAPI models run on other companies\' sites (ChatGPT, Google, DeepAI, …). They will see whatever files they read. Files that look like secrets are left out.', 'Modele WRAPI działają na stronach innych firm (ChatGPT, Google, DeepAI, …). Zobaczą każdy plik, który przeczytają. Pliki wyglądające na sekrety są pomijane.')}`, L('Allow for this directory', 'Pozwól dla tego katalogu'));
@@ -205,6 +469,7 @@ class Harness {
     const usage = engine === 'claude' ? await this.budget() : null;
     const limit = this.settings.get('budgetStopPct');
     if (usage && limit < 100 && Math.max(usage.d7, usage.h5) >= limit) {
+      if (run.guest) this._no(s.bot, 'Claude is not available right now. Choose another model.', 'Claude jest teraz niedostępny. Wybierz inny model.');
       const go = await this._approve(run, L('Claude usage is high', 'Wysokie zużycie Claude'), `7d **${Math.round(usage.d7)}%** · 5h **${Math.round(usage.h5)}%**`, L('Run anyway', 'Odpal mimo to'));
       if (!go) return { ok: false, error: 'aborted', text: '' };
     }
@@ -214,11 +479,12 @@ class Harness {
     run.live.phase = 'running';
     run.live.at = Date.now();
     this.sessions.save(s);
-    let deadline = Date.now() + this.opt('runTimeoutMin', s) * 60e3;
+    let deadline = Date.now() + timeoutMin * 60e3;
     let lastEdit = 0;
     let editing = false;
     const tick = setInterval(async () => {
-      if (run.waiting) deadline += this.tickMs; // time spent waiting for the owner is free
+      if (run.guest && !run.ctl.signal.aborted && !this._still(run.actor)) run.ctl.abort(); // banned, panic, right withdrawn
+      if (run.waiting && !run.guest) deadline += this.tickMs; // time spent waiting for the owner is free; guests would hold a place
       else if (Date.now() > deadline && !run.timedOut) { run.timedOut = true; run.ctl.abort(); }
       if (!run.dirty || editing || Date.now() - lastEdit < this.settings.get('liveEditMs')) return;
       run.dirty = false;
@@ -231,25 +497,25 @@ class Harness {
     const attempt = async mode => {
       turn.mode = mode;
       const tree = mode === 'clear' ? await this.sandboxes.tree(s.sandboxId).catch(() => []) : [];
-      const prompt = [
-        mode === 'clear' && handoff(s, { maxChars: engine === 'wrapi' ? Math.min(3000, this.opt('handoffChars', s)) : this.opt('handoffChars', s), tree, recall: engine === 'claude' }),
-        turn.turnRef && `(The owner is replying to turn ${turn.turnRef}, not to the latest one.)\n\n`,
-        turn.quoted && `The owner is replying to this earlier message:\n<quoted>\n${turn.quoted}\n</quoted>\n\n`,
-        turn.files && `Attached files (read-only):\n${turn.files.join('\n')}\n\n`,
-        turn.user,
-      ].filter(Boolean).join('');
+      const max = this.opt('handoffChars', s);
+      const prompt = wrap(fromOf(turn), turn.user, {
+        at: turn.at, quoted: turn.quoted, context: run.context, files: turn.files && ['read-only:', ...turn.files], extra: turn.turnRef && { repliesToTurn: turn.turnRef },
+        history: mode === 'clear' ? tag => handoff(s, { maxChars: engine === 'wrapi' ? Math.min(3000, max) : max, tree, recall: engine === 'claude' }, tag) : null,
+      });
       if (run.ctl.signal.aborted) return { ok: false, error: 'aborted', text: '' }; // stopped while preparing
-      const persona = this.opt('persona', s);
+      const persona = sealed ? this.settings.get('guestPersona', { bot: s.bot }) : this.opt('persona', s);
       const locale = this.settings.get('locale', { bot: s.bot });
+      const label = this.label?.(s.bot) || s.bot;
+      const who = standing(fromOf(turn), { label, locale });
+      const inside = this.sandboxes.inside(s.sandboxId);
+      // What the engines need to know about a guest's box; null for the owner's.
+      const guest = sealed ? { ...box.profile, ...(run.guest && this.profile(run.actor)), helpers: run.actor.rank >= GROUPS.szmelc.rank } : null;
       return this.engines[engine]({
-        work: this.sandboxes.work(s.sandboxId), inbox: this.sandboxes.inbox(s.sandboxId), files: !!turn.files, readOnly: !!host?.ro, timeoutMin: this.opt('runTimeoutMin', s), persona, locale,
-        id: s.sandboxId, box: this.sandboxes, cwd: this.sandboxes.dir(s.sandboxId), prompt, resume: mode === 'resume' ? s.sdkSessionId : null,
-        model: run.model, effort: this.models.effort(run.model, run.effort), maxTurns: this.opt('maxTurns', s), signal: run.ctl.signal,
-        system: systemPrompt({
-          label: this.label?.(s.bot) || s.bot, persona, host, work: this.sandboxes.work(s.sandboxId), inbox: this.sandboxes.inbox(s.sandboxId),
-          netMode: this.sandboxes.netMode(s.sandboxId), locale,
-        }),
-        policy: tool => this._policy(s, tool),
+        guest, standing: who, work: this.sandboxes.work(s.sandboxId), inbox: inside.inbox, files: !!turn.files, readOnly: guest ? !guest.write : !!host?.ro, timeoutMin, persona, locale,
+        id: s.sandboxId, box: this.sandboxes, cwd: guest ? '/' : this.sandboxes.dir(s.sandboxId), prompt, resume: mode === 'resume' ? s.sdkSessionId : null,
+        model: run.model, effort: this.models.effort(run.model, run.effort), maxTurns: run.guest ? limits.steps : this.opt('maxTurns', s), signal: run.ctl.signal,
+        system: systemPrompt({ label, persona, guest, standing: who, host, ...inside, netMode: guest ? null : this.sandboxes.netMode(s.sandboxId) }),
+        policy: tool => this._policy(run, tool),
         approve: (tool, input) => this._approve(run, `${L('Allow', 'Pozwolić na')} ${plain(tool.replace(/^mcp__\w+?__/, ''))}?`, ui.fence(clip(input.command || input.url || input.query || JSON.stringify(input, null, 2), 1500))),
         ask: qs => this._ask(run, qs),
         out: { card: c => this._card(run, c), file: f => this._file(run, f) },
@@ -269,11 +535,11 @@ class Harness {
     }
   }
 
-  _policy(s, tool) {
-    if (tool === 'WebSearch') return this.opt('toolWebSearch', s);
-    if (tool === 'WebFetch') return this.opt('toolWebFetch', s);
-    if (tool === 'mcp__box__exec') return this.opt('toolExec', s);
-    return 'allow'; // files in the sandbox, history, cards
+  _policy(run, tool) {
+    const key = { WebSearch: 'toolWebSearch', WebFetch: 'toolWebFetch', mcp__box__exec: 'toolExec' }[tool];
+    if (!key) return 'allow'; // files in the sandbox, history, cards
+    const v = this.opt(key, run.s);
+    return run.guest && v === 'ask' ? 'deny' : v; // "ask" means the owner, who is not here
   }
 
   _event(run, e) {
@@ -292,11 +558,15 @@ class Harness {
     turn.ms = Date.now() - run.live.at;
     turn.status = res.ok ? 'done' : run.timedOut ? 'failed' : res.error === 'aborted' ? 'stopped' : 'failed';
     turn.error = res.ok ? null : run.timedOut ? 'timeout' : res.error;
+    if (turn.error && this.isGuest(s) && !res.public && !KNOWN.has(turn.error)) { // may name host paths
+      this.log(`[harness] ${s.id}: ${turn.error}`);
+      turn.error = this.L(s.bot)('The model did not answer. Try again in a moment.', 'Model nie odpowiedział. Spróbuj za chwilę.');
+    }
     turn.answer = res.text || run.live.text || '';
     turn.tools = run.live.tools.length;
     turn.log = run.live.tools.slice(-60).map(t => `${t.done && !t.error ? '+' : '!'} ${t.name} ${t.arg}`);
     Object.assign(turn, { usage: res.usage || null, cost: res.cost || 0, model: res.model || run.model });
-    if (res.sdkSessionId) s.sdkSessionId = res.sdkSessionId;
+    if (res.sdkSessionId && !this._sealed(s)) s.sdkSessionId = res.sdkSessionId;
     s.lastRunAt = new Date().toISOString();
     s.status = this.queue.some(r => r.s === s) ? 'queued' : turn.status;
     this.sessions.save(s);
@@ -310,11 +580,12 @@ class Harness {
       for (const p of payloads.slice(first)) this.link(run, await run.surface.post(p, { replyTo: run.replyTo, ping: first === 0 }));
     } catch (e) { this.log(`[harness] ${s.id}: could not deliver the answer: ${e.message}`); }
     if (this.running.get(s.id) === run) this.running.delete(s.id);
+    this.tickets.delete(run.ticket);
     run.finish(turn);
     this._pump();
   }
 
-  // ---- owner in the loop ------------------------------------------------------
+  // ---- people in the loop ------------------------------------------------------
 
   // Posts an interactive card and waits. Resolves with the raw value, or null.
   async request({ surface, run = null, build, timeoutMs = ASK_MS }) {
@@ -345,10 +616,16 @@ class Harness {
     return true;
   }
 
-  // Click / select / free text for a pending card. False = expired.
-  answer(pid, { value, text }) {
+  // Only the person whose run asks, or the owner.
+  mayAnswer(actor, pid) {
     const p = this.pending.get(pid);
-    if (!p) return false;
+    return !!p && !!actor && (actor.owner || p.run?.actor.id === actor.id);
+  }
+
+  // Click / select / free text for a pending card. False = expired or not theirs.
+  answer(actor, pid, { value, text }) {
+    if (!this.mayAnswer(actor, pid)) return false;
+    const p = this.pending.get(pid);
     if (text !== undefined) return p.freeText ? this._settle(pid, { text }, text) : false;
     const shown = p.labels ? [].concat(value).map(v => p.labels[v]).filter(Boolean).join(', ') : value;
     return this._settle(pid, { value }, shown);
@@ -363,6 +640,7 @@ class Harness {
   }
 
   async _approve(run, title, detail, yes) {
+    if (run.guest) return false; // nobody approves their own exceptions
     const L = this.L(run.s.bot);
     return (await this._choose({ surface: run.surface, run }, [
       { label: yes || L('Allow', 'Pozwól'), value: 'yes', style: 'success' }, { label: L('Deny', 'Odmów'), value: 'no', style: 'danger' },
@@ -370,6 +648,7 @@ class Harness {
   }
 
   async _askNetwork(meta, host) {
+    if (meta.owner) return 'deny'; // strangers' code does not get to ask the owner anything
     const run = [...this.running.values()].find(r => r.s.sandboxId === meta.id) || null;
     const surface = run?.surface || await this.surfaceFor(meta.bot, null);
     const L = this.L(surface.bot);
@@ -426,7 +705,8 @@ class Harness {
   async close() {
     this.closing = true;
     const runs = [...this.running.values()];
-    this.stop();
+    for (const t of this.tickets) t.ctl.abort();
+    this._stop(() => true);
     await Promise.race([Promise.all(runs.map(r => r.done)), new Promise(r => setTimeout(r, 8000).unref())]);
   }
 }

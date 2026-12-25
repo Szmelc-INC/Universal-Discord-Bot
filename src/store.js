@@ -36,11 +36,13 @@ class SessionStore {
     try { this.index = new Map(JSON.parse(fs.readFileSync(this.indexFile, 'utf8'))); } catch { this.index = new Map(); }
   }
 
-  create({ bot, sandboxId = null, channelId = null, title = '', overrides = {} }) {
+  // ownerId: whose session it is. Sessions without one are older than guests and
+  // belong to the owner of the bots.
+  create({ bot, ownerId = null, group = null, sandboxId = null, channelId = null, title = '', overrides = {} }) {
     let id;
     do id = newId('s'); while (this.items.has(id));
     const now = new Date().toISOString();
-    const s = { id, bot, sandboxId, channelId, title, status: 'idle', sdkSessionId: null, createdAt: now, updatedAt: now, overrides, turns: [], cards: {} };
+    const s = { id, bot, ownerId, group, shared: false, sandboxId, channelId, title, status: 'idle', sdkSessionId: null, createdAt: now, updatedAt: now, overrides, turns: [], cards: {} };
     this.items.set(id, s);
     this.save(s);
     return s;
@@ -48,8 +50,9 @@ class SessionStore {
 
   get(id) { return this.items.get(id) || null; }
 
-  list({ bot, limit = 25 } = {}) {
-    return [...this.items.values()].filter(s => !bot || s.bot === bot)
+  // filter: s => bool, e.g. whose sessions
+  list({ bot, limit = 25, filter = () => true } = {}) {
+    return [...this.items.values()].filter(s => (!bot || s.bot === bot) && filter(s))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, limit);
   }
 
@@ -69,8 +72,14 @@ class SessionStore {
 
   link(messageId, sessionId, turn) {
     this.index.set(messageId, [sessionId, turn]);
-    while (this.index.size > MAX_INDEX) this.index.delete(this.index.keys().next().value);
+    while (this.index.size > MAX_INDEX) this.index.delete(this._stalest());
     this._saveIndex();
+  }
+
+  // Oldest link, those of guests first: they must not push out the owner's.
+  _stalest() {
+    for (const [m, [id]] of this.index) { const g = this.items.get(id)?.group; if (g && g !== 'owner') return m; }
+    return this.index.keys().next().value;
   }
 
   byMessage(messageId) {

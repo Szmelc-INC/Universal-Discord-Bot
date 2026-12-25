@@ -139,6 +139,15 @@ test('wrapi command line and prompts', () => {
   assert.ok(a.includes('-read-only') && a[a.indexOf('-ro') + 1] === '/i' && a.at(-1) === '-');
   assert.ok(!a.includes('-net'));
   assert.deepEqual(argv({ ...run, model: 'wrapi:chain/council' }, 'wrapi').slice(-3), ['run', 'council', '-']);
+  // a guest: commands only through the box, no helpers for strangers
+  const box = { runner: () => ['/bin/agentbot', 'guest-exec', 'g22222'] };
+  const guest = { write: false, execTimeoutSec: 20, helpers: false };
+  const g = argv({ ...run, id: 'g22222', box, guest, readOnly: true, files: true, inbox: '/inbox', maxTurns: 8, timeoutMin: 4 }, 'wrapi');
+  const flag = f => g[g.indexOf(f) + 1];
+  assert.deepEqual([flag('-runner'), flag('-run-timeout'), flag('-depth'), flag('-steps'), flag('-timeout')], ['/bin/agentbot guest-exec g22222', '20s', '0', '8', '4m']);
+  assert.ok(g.includes('-read-only') && !g.includes('-ro') && !g.includes('-net') && g.at(-1) === '-');
+  assert.ok(!argv({ ...run, box, guest: { ...guest, helpers: true } }, 'wrapi').includes('-depth'));
+  for (const bad of [null, [], ['/a b', 'x']]) assert.throws(() => argv({ ...run, box: { runner: () => bad }, guest }, 'wrapi'), /no usable runner/);
   assert.throws(() => argv({ ...run, model: 'wrapi:x -net' }, 'wrapi'), /bad WRAPI model/);
   const p = host => systemPrompt({ label: 'O', work: '/w', inbox: '/i', netMode: 'ask', locale: 'en', host });
   assert.match(p({ ro: false }), /REAL project[\s\S]*every change takes effect/);

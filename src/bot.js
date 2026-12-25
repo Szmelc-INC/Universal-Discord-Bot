@@ -1,6 +1,8 @@
 'use strict';
-// One Discord bot: client wiring, the allowlist guard at both edges and its
-// own set of hot-reloadable modules. Everything shared between bots (sessions,
+// One Discord bot: client wiring, the guard at both edges and its own set of
+// hot-reloadable modules. The owner is heard as always; everybody else is a
+// guest and only gets as far as src/access.js and a module's `access` map say.
+// Everything shared between bots (sessions,
 // sandboxes, settings, inbox, control socket) belongs to src/app.js.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,7 +11,9 @@ const {
 } = require('discord.js');
 
 const paths = require('./paths');
-const { createPolicy, PolicyError } = require('./policy');
+const { createPolicy, PolicyError, publicMessage } = require('./policy');
+const { CAPS, GROUPS } = require('./caps');
+const { Limiter } = require('./limiter');
 const { Inbox } = require('./inbox');
 const { ModuleLoader } = require('./loader');
 const { splitText, serializeMessage, sinceToSnowflake } = require('./discord-util');
@@ -17,6 +21,7 @@ const { SNOWFLAKE } = require('./config');
 const { lang } = require('./ui');
 
 const MAX_FILE = 10 * 1024 * 1024;
+const MINUTE = 60e3;
 
 function makeClient(messageContent) {
   const intents = [
@@ -70,6 +75,15 @@ class Bot {
     this.startedAt = Date.now();
     this.lastSentId = null;
     this.commandsHash = null;
+    this.access = shared.access;
+    this.settings = shared.settings;
+    this.sessions = shared.sessions;
+    this.actors = new WeakMap(); // interaction or message -> actor
+    // Guests only. What is above these is dropped without a word.
+    this.limiters = {
+      input: new Limiter(20, MINUTE), typing: new Limiter(60, MINUTE), // per person
+      refusal: new Limiter(3, MINUTE), refusals: new Limiter(20, MINUTE), // per person, all together
+    };
     // Non-enumerable so it can never end up in JSON.stringify / util.inspect dumps.
     Object.defineProperty(this, '_token', { value: token, enumerable: false });
     const self = this;
@@ -87,7 +101,10 @@ class Bot {
         policy: this.policy,
         inbox: this.inbox,
         log: (...a) => log(`[${name}]`, ...a),
-        surface: channelId => this.surface(channelId),
+        actor: x => this.actor(x),
+        needs: command => this.loader.commandNeeds(command),
+        surface: (channelId, actor) => this.surface(channelId, actor),
+        refuse: (x, text) => this.refuse(x, text),
         dataDir: path.join(paths.stateDir(), 'modules', name),
         get client() { return self.client; },
       }),
@@ -122,15 +139,7 @@ class Bot {
   wire() {
     const { log } = this;
     const c = this.client;
-    c.on(Events.MessageCreate, async m => {
-      if (m.author?.id === c.user.id) return;
-      if (!this.policy.acceptMessage({ authorId: m.author?.id, authorBot: m.author?.bot, guildId: m.guildId })) return;
-      const entry = serializeMessage(m, c.user.id);
-      if (!entry.mentionsBot && entry.replyTo && this.lastSentIds?.has(entry.replyTo)) entry.mentionsBot = true;
-      this.inbox.append({ ...entry, bot: this.name });
-      if (this.inbox.lastTaken === entry.id) { await m.react('📨').catch(() => {}); return; }
-      await this.loader.dispatch('messageCreate', m);
-    });
+    c.on(Events.MessageCreate, m => this.onMessage(m).catch(e => log(`[bot] message error: ${e.message}`)));
     c.on(Events.MessageReactionAdd, async (reaction, user) => {
       if (user.id === c.user.id) return;
       const msg = reaction.message;
@@ -147,33 +156,121 @@ class Bot {
     c.on(Events.Warn, w => log(`[bot] warn: ${w}`));
   }
 
+  async onMessage(m) {
+    const me = this.client.user.id;
+    if (!m.author || m.author.id === me || m.author.bot || !this.policy.acceptPlace(m.guildId)) return;
+    if (!this.policy.isOwner(m.author.id)) return this.onGuestMessage(m);
+    const entry = serializeMessage(m, me);
+    if (!entry.mentionsBot && entry.replyTo && this.lastSentIds?.has(entry.replyTo)) entry.mentionsBot = true;
+    this.inbox.append({ ...entry, bot: this.name });
+    if (this.inbox.lastTaken === entry.id) { await m.react('📨').catch(() => {}); return; }
+    await this.loader.dispatch('messageCreate', m);
+  }
+
+  // Guests are heard only when they talk to us: in a DM, by mention, or by
+  // replying to a message of a session. Never in the inbox: agents on the host
+  // take that for the owner's words.
+  async onGuestMessage(m) {
+    if (!this.access || m.system || m.webhookId) return;
+    const ref = m.reference?.type === 1 ? null : m.reference?.messageId;
+    const session = ref && this.sessions?.byMessage(ref)?.session;
+    if (m.guildId && !m.mentions?.users?.has(this.client.user.id) && session?.bot !== this.name) return;
+    if (!this.limiters.input.allow(m.author.id) || !await this.located(m)) return;
+    const actor = this.actor(m);
+    if (!actor.can('chat')) return;
+    this.noteInput(actor, m.content);
+    await this.loader.dispatchGuest('messageCreate', m);
+  }
+
+  noteInput({ id, name, group, bot, via, place }, text) {
+    this.access.note({ what: 'input', user: id, name, group, bot, via, guildId: place.guildId, channelId: place.channelId, text: String(text ?? '').slice(0, 1000) });
+  }
+
+  // Rules name channels, and a thread falls under its parent's. Without the
+  // channel we cannot tell, so a guest there is not served.
+  async located(x) {
+    if (!x.guildId || x.channel) return true;
+    return !!await this.client.channels.fetch(x.channelId).catch(() => null) && !!x.channel;
+  }
+
+  // Who is behind a message or an interaction (ACCESS.md, section 2).
+  actor(x) {
+    let a = this.actors.get(x);
+    if (a) return a;
+    if (!this.access) throw new Error('access control is not available');
+    const user = x.user || x.author;
+    const isMessage = !x.user;
+    const via = isMessage ? (x.reference?.messageId && x.reference.type !== 1 ? 'reply' : x.mentions?.users?.has(this.client.user.id) ? 'mention' : 'message')
+      : x.isContextMenuCommand?.() ? 'menu' : x.isModalSubmit?.() ? 'form' : x.isMessageComponent?.() ? 'button' : 'command';
+    a = this.access.actor({
+      userId: user.id, name: user.username, display: x.member?.displayName || user.globalName || user.username, bot: this.name, via,
+      guildId: x.guildId ?? null, guildName: x.guild?.name, channelId: x.channelId, channelName: x.channel?.name, parentId: x.channel?.isThread?.() ? x.channel.parentId : null,
+    });
+    this.actors.set(x, a);
+    return a;
+  }
+
   async onInteraction(i) {
-    if (!this.policy.acceptInteraction({ userId: i.user.id, guildId: i.guildId })) return; // ignore everything else
+    if (!this.policy.acceptPlace(i.guildId)) return; // ignore everything else
+    const owner = this.policy.isOwner(i.user.id);
+    if (!owner && (!this.access || !this.limiters[i.isAutocomplete() ? 'typing' : 'input'].allow(i.user.id) || !await this.located(i))) return;
     if (i.isAutocomplete()) {
       const found = this.loader.findCommand(i.commandName);
-      if (found?.mod.autocomplete) await found.mod.autocomplete(i, found.ctx);
+      if (!found?.mod.autocomplete) return;
+      if (!owner && !this.may(i, this.loader.commandNeeds(i.commandName))) return;
+      await found.mod.autocomplete(i, found.ctx);
       return;
     }
-    if (i.isChatInputCommand()) {
+    if (i.isChatInputCommand() || i.isContextMenuCommand?.()) {
       const found = this.loader.findCommand(i.commandName);
-      if (!found) return i.reply({ content: 'Unknown command (module not loaded).', flags: MessageFlags.Ephemeral });
-      this.inbox.append({
-        id: i.id, bot: this.name, kind: 'command', guildId: i.guildId ?? null, channelId: i.channelId,
-        author: { id: i.user.id, name: i.user.username, bot: false },
-        content: `/${i.commandName} ${formatOptions(i.options.data)}`.trim(),
-      });
-      if (found.mod.ownerOnly !== false && !this.policy.isOwner(i.user.id)) {
-        return i.reply({ content: 'Owner only.', flags: MessageFlags.Ephemeral });
+      const content = `/${i.commandName} ${formatOptions(i.options.data)}`.trim();
+      if (!owner) {
+        if (!await this.admit(i, found && this.loader.commandNeeds(i.commandName), content)) return;
+      } else if (!found) {
+        return i.reply({ content: 'Unknown command (module not loaded).', flags: MessageFlags.Ephemeral });
+      } else {
+        this.inbox.append({
+          id: i.id, bot: this.name, kind: 'command', guildId: i.guildId ?? null, channelId: i.channelId,
+          author: { id: i.user.id, name: i.user.username, bot: false }, content,
+        });
       }
       return this.guarded(i, `/${i.commandName}`, () => found.mod.execute(i, found.ctx));
     }
     if ((i.isMessageComponent?.() || i.isModalSubmit?.()) && i.customId) {
       // customId convention: "<module>:<action>[:payload]"
-      const entry = this.loader.get(i.customId.split(':')[0]);
+      const [module, action] = i.customId.split(':');
+      const entry = this.loader.get(module);
       if (!entry?.mod.components) return;
-      if (entry.mod.ownerOnly !== false && !this.policy.isOwner(i.user.id)) return;
+      if (!owner && !await this.admit(i, this.loader.needs(module, 'components', action), [i.customId, ...[...(i.fields?.fields?.values?.() ?? [])].map(f => f.value)].join(' '))) return;
       await this.guarded(i, i.customId, () => entry.mod.components(i, entry.ctx));
     }
+  }
+
+  may(x, cap) { const a = this.actor(x); return a.owner || (!!cap && a.can('chat') && a.can(cap)); }
+
+  // The door for guests' commands and clicks: silence for people who cannot use
+  // this bot at all, one short line for those who only miss something.
+  async admit(i, cap, what) {
+    const actor = this.actor(i);
+    if (!actor.can('chat')) return false;
+    this.noteInput(actor, what);
+    if (this.may(i, cap)) return true;
+    const L = this.L();
+    await this.refuse(i, cap ? `${L('You cannot do this here. Missing', 'Nie możesz tego tu zrobić. Brakuje')}: ${L(CAPS[cap].en, CAPS[cap].pl)}` : L('Only the owner can do this.', 'To może tylko właściciel.'));
+    return false;
+  }
+
+  L() { return lang(this.settings?.get('locale', { bot: this.name }) || 'en'); }
+
+  // Tells a guest no: ephemeral, or as a reply to their message. Rate limited,
+  // so nobody can make us talk without end.
+  async refuse(x, text) {
+    const actor = this.actor(x);
+    if (!actor.owner && !(this.limiters.refusal.allow(actor.id) && this.limiters.refusals.allow())) return;
+    const content = String(text).slice(0, 1900);
+    if (x.author) await (await this.surface(x.channelId, actor)).post({ content }, { replyTo: x.id });
+    else if (x.deferred || x.replied) await x.followUp({ content, flags: MessageFlags.Ephemeral });
+    else await x.reply({ content, flags: MessageFlags.Ephemeral });
   }
 
   // Runs a handler; a failure becomes an ephemeral message instead of
@@ -182,6 +279,7 @@ class Bot {
     try { await fn(); }
     catch (e) {
       this.log(`[bot] ${what} failed: ${e.message}`);
+      if (!this.policy.isOwner(i.user.id)) return this.refuse(i, publicMessage(e, null, this.L())).catch(() => {});
       const msg = { content: `Error: ${e.message}`.slice(0, 1900), flags: MessageFlags.Ephemeral };
       if (i.deferred || i.replied) await i.followUp(msg).catch(() => {});
       else await i.reply(msg).catch(() => {});
@@ -192,7 +290,7 @@ class Bot {
   // DMs. DM commands have to be global, so they are pinned to the bot-DM
   // context: they never show up on any server the app is in.
   async syncCommands(force = false) {
-    const body = this.loader.commandsJSON();
+    const body = this.loader.commandsJSON().map(c => (this.guestCommand(c.name) ? c : { ...c, default_member_permissions: '0' }));
     const hash = JSON.stringify(body);
     if (!force && hash === this.commandsHash) return { changed: false, count: body.length };
     const rest = new REST({ version: '10' }).setToken(this._token);
@@ -207,6 +305,12 @@ class Bot {
     this.commandsHash = hash;
     this.log(`[bot] synced ${body.length} slash commands to ${synced.length} guild(s) and DMs`);
     return { changed: true, count: body.length, guilds: synced };
+  }
+
+  // Could anybody but the owner use it by default? If not, members do not see it.
+  guestCommand(name) {
+    const cap = this.loader.commandNeeds(name);
+    return !!cap && Object.values(GROUPS).some(g => g.caps[this.name]?.includes(cap));
   }
 
   // ---- outbound (all paths go through resolveTarget + policy) -------------
@@ -272,21 +376,31 @@ class Bot {
   }
 
   // Output side of the harness: one channel, checked against the policy once.
-  async surface(channelId) {
-    const channel = await this.resolveTarget(channelId || 'dm');
+  // actor: the guest who is being answered; only this opens their own DM.
+  async surface(channelId, actor = null) {
+    const channel = actor && !actor.owner ? await this.guestChannel(channelId, actor) : await this.resolveTarget(channelId || 'dm');
     return {
       bot: this.name,
       channelId: channel.id,
-      post: async (payload, { replyTo, ping = false } = {}) => {
+      // mention: the one user whose <@id> in the payload may ping
+      post: async (payload, { replyTo, ping = false, mention } = {}) => {
         const msg = await channel.send({
           ...payload,
-          allowedMentions: { parse: [], repliedUser: ping },
+          allowedMentions: { parse: [], repliedUser: ping, ...(mention && { users: [mention] }) },
           ...(replyTo && { reply: { messageReference: replyTo, failIfNotExists: false } }),
         });
         return msg.id;
       },
       edit: (id, payload) => channel.messages.edit(id, payload),
     };
+  }
+
+  async guestChannel(channelId, { id, place }) {
+    if (!channelId || channelId !== place.channelId) throw new PolicyError('guests are answered where they wrote');
+    if (!place.dm) return this.resolveTarget(channelId);
+    const channel = await (await this.client.users.fetch(id)).createDM();
+    if (channel.id !== channelId) throw new PolicyError('not the direct messages of this guest');
+    return channel;
   }
 
   async read({ target, since, limit = 20 }) {

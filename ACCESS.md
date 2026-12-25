@@ -85,6 +85,8 @@ access: {
 - A capability opens the door; **ownership is checked separately**. Ids in buttons are guessable: before touching a session or
   box call `ctx.harness.own(actor, session)` / `ctx.harness.ownBox(actor, boxId)`. Both throw for foreign objects.
 - Commands that no guest can use get `default_member_permissions: "0"`, so members do not see them.
+- `ctx.surface(channelId, actor)`: for a guest only the channel they wrote in, or their own DM. `ctx.refuse(x, text)`: a short
+  "no", rate limited. Errors other than `Refusal` (src/policy.js) are not shown to guests: they may name host paths.
 - Refusals: banned, or no `chat` on this bot: silence. Otherwise a short ephemeral line naming what is missing.
 - Guest input never enters `inbox.jsonl` (host agents read that as the owner's words). It goes to the audit trail.
 
@@ -145,7 +147,7 @@ sender:
 
 ```js
 standing(actor, { label, locale })   // text for the system prompt / WRAPI context: channel, hierarchy, how to treat this person
-wrap(actor, text, { quoted, context, files })  // the user turn: labelled message, quoted message, channel background
+wrap(author, text, { quoted: { text, from, at }, context: [{ from, at, text }], files, history, extra, at })  // the user turn
 ```
 
 - Names, server and channel names and message texts are untrusted: JSON-encoded in the header, and the body sits between
@@ -164,7 +166,15 @@ wrap(actor, text, { quoted, context, files })  // the user turn: labelled messag
 - Guests: `access.take()` first, own queue (`guestConcurrent`, never takes the owner's slots), limits from the actor instead of
   `/config`, model from `guestModel` unless `models.pick`; Claude only with `models.claude`; never `hostPath`.
 - Questions and approvals of a run are answered only by its actor or the owner.
-- Permissions are checked again when the run starts, not only when it was queued.
+- Models guests may name are an allowlist (`models.forGuests`): automatic choice, a fixed set of question-in/answer-out chains, and
+  sites the live catalog knows to need no login. No catalog: only automatic. `guestModel` must be on it too.
+- `access.onChange` runs `harness.enforce()`: panic, bans and lost `chat` end runs, commands and boxes at once.
+- Permissions are checked again when the run starts, not only when it was queued; a run ends when its actor loses `chat`.
+- Methods take the actor first: `own`, `ownBox`, `stop(actor, session?)`, `retry`, `remove`, `answer(actor, pid, …)`, `share`,
+  `exec(actor, box, { command })` (what /run uses; counts like a run). `vet()` and `room()` say no without counting.
+  `await stopGuests(userId?)` ends runs, commands and boxes of all guests or of one (panic, bans).
+- A turn stores its author. The owner retrying a guest's turn does not make the text the owner's.
+- The owner working in a guest's session or box gets the guest environment: no `persona`, no host paths, no transcript.
 
 ## 7. WRAPI
 
