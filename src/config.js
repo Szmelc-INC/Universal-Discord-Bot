@@ -42,10 +42,10 @@ function bots(raw) {
 
 function mounts(list) {
   if (list === undefined) return [];
-  if (!Array.isArray(list)) throw new Error('config.sandbox.mounts must be an array of absolute paths');
+  if (!Array.isArray(list)) throw new Error('config.sandbox: mounts and hostRoots must be arrays of absolute paths');
   return list.map(p => {
     const abs = expand(p);
-    if (!path.isAbsolute(abs) || path.normalize(abs) !== abs || abs === '/') throw new Error(`config.sandbox.mounts: bad path ${JSON.stringify(p)}`);
+    if (!path.isAbsolute(abs) || path.normalize(abs) !== abs || abs === '/') throw new Error(`config.sandbox: bad path ${JSON.stringify(p)}`);
     return abs;
   });
 }
@@ -73,7 +73,9 @@ function normalize(raw) {
     sandbox: {
       root: raw.sandbox?.root ? expand(raw.sandbox.root) : null, // null = <state>/sandboxes
       mounts: mounts(raw.sandbox?.mounts),                       // extra read-only host paths
+      hostRoots: mounts(raw.sandbox?.hostRoots ?? ['~']),        // where sessions may work on real directories
     },
+    wrapi: { bin: expand(raw.wrapi?.bin || '~/.local/bin/wrapi'), url: String(raw.wrapi?.url || 'http://127.0.0.1:8787') },
   });
 }
 

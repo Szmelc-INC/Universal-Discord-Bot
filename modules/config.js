@@ -3,6 +3,7 @@
 // allowlists and host mounts are not settings; they only exist in config.json.
 const ui = require('../src/ui');
 const { SCHEMA, GROUPS } = require('../src/settings');
+const { modelSelects, suggestModels, suggestPaths } = require('./_lib/pickers');
 
 const { text, small, sep, row, button, option, select, card, show, desc, code, clip } = ui;
 const SOURCES = { bot: ['this bot', 'ten bot'], global: ['all bots', 'wszystkie boty'], 'config.json': ['config.json', 'config.json'], default: ['default', 'domyślne'] };
@@ -31,11 +32,12 @@ function detail(ctx, key, scope) {
   if (!s) throw new Error(`unknown setting "${key}"`);
   if (s.global) scope = 'global';
   const cur = ctx.settings.get(key, { bot: ctx.bot });
-  const opts = s.type === 'bool' ? ['on', 'off'] : s.choices || s.suggest;
+  const opts = s.type === 'bool' ? ['on', 'off'] : s.choices;
   return card([
     text(`### ${key}\n${L(s.en, s.pl)}`),
     text(`${L('Now', 'Teraz')}: ${ui.fence(clip(format(cur), 1500))}`),
     small(`${L('Source', 'Źródło')}: ${L(...SOURCES[ctx.settings.source(key, ctx.bot)])} · ${L('default', 'domyślnie')}: ${code(format(s.def), 200)}${s.type === 'int' ? ` · ${s.min}–${s.max}` : ''}`),
+    ...(key === 'model' ? modelSelects(ctx, `config:v:${key}:${scope}`, cur) : []),
     opts && select(`config:v:${key}:${scope}`, L('Choose…', 'Wybierz…'), opts.map(o => option(o, o, undefined, { default: o === format(cur) }))),
     row(
       s.type !== 'bool' && !s.choices && button(L('Edit', 'Edytuj'), `config:e:${key}:${scope}`, 'primary'),
@@ -66,7 +68,7 @@ module.exports = {
     name: 'config', ...desc('View and change settings', 'Zobacz i zmień ustawienia'),
     options: [
       { type: 3, name: 'key', ...desc('Setting (empty opens the panel)', 'Ustawienie (puste otwiera panel)'), autocomplete: true },
-      { type: 3, name: 'value', ...desc('New value; "reset" restores the default', 'Nowa wartość; "reset" przywraca domyślną'), max_length: 4000 },
+      { type: 3, name: 'value', ...desc('New value; "reset" restores the default', 'Nowa wartość; "reset" przywraca domyślną'), max_length: 4000, autocomplete: true },
       { type: 3, name: 'scope', ...desc('Who it applies to (default: this bot)', 'Kogo dotyczy (domyślnie: ten bot)'), choices: [{ name: 'this bot', value: 'bot' }, { name: 'all bots', value: 'global' }] },
     ],
   }],
@@ -82,8 +84,16 @@ module.exports = {
   },
 
   async autocomplete(i, ctx) {
-    const q = i.options.getFocused().toLowerCase();
-    await i.respond(Object.entries(SCHEMA).filter(([k, s]) => `${k} ${s.en} ${s.pl}`.toLowerCase().includes(q)).slice(0, 25)
+    const f = i.options.getFocused(true);
+    const q = f.value.toLowerCase();
+    if (f.name === 'value') {
+      const key = i.options.getString('key');
+      const s = SCHEMA[key];
+      if (key === 'model') return i.respond(suggestModels(ctx, f.value));
+      if (key === 'hostPath') return i.respond(suggestPaths(ctx, f.value));
+      return i.respond((s?.type === 'bool' ? ['on', 'off'] : s?.choices || []).concat(s ? ['reset'] : []).filter(v => v.includes(q)).map(v => ({ name: v, value: v })));
+    }
+    return i.respond(Object.entries(SCHEMA).filter(([k, s]) => `${k} ${s.en} ${s.pl}`.toLowerCase().includes(q)).slice(0, 25)
       .map(([k]) => ({ name: clip(`${k} = ${format(ctx.settings.get(k, { bot: ctx.bot }))}`, 100), value: k })));
   },
 

@@ -11,8 +11,7 @@ const def = (group, type, value, en, pl, extra = {}) => ({ group, type, def: val
 
 const SCHEMA = {
   // agent
-  model: def('agent', 'text', 'opus', 'Claude model (alias or full id)', 'Model Claude (alias lub pełne id)',
-    { suggest: ['opus', 'sonnet', 'haiku', 'fable'], pattern: /^[a-z0-9][a-z0-9.\-[\]]{1,63}$/ }),
+  model: def('agent', 'text', 'opus', 'Claude model or WRAPI site', 'Model Claude albo strona WRAPI', { pattern: /^(wrapi:(chain\/)?[a-z0-9][a-z0-9:-]{0,40}|[a-z0-9][a-z0-9.\-[\]]{1,63})$/ }),
   effort: def('agent', 'enum', 'medium', 'Reasoning effort', 'Wysiłek rozumowania', { choices: ['low', 'medium', 'high', 'xhigh', 'max'] }),
   continueMode: def('agent', 'enum', 'clear', 'Reply: clear = fresh context + short handoff, resume = full transcript, auto = resume only while the cache is warm',
     'Reply: clear = czysty kontekst + krótki handoff, resume = pełna historia, auto = resume tylko gdy cache ciepły', { choices: ['clear', 'auto', 'resume'] }),
@@ -22,6 +21,8 @@ const SCHEMA = {
   runTimeoutMin: def('agent', 'int', 30, 'Hard time limit per run (minutes)', 'Twardy limit czasu przebiegu (minuty)', { min: 1, max: 240 }),
   maxConcurrent: def('agent', 'int', 2, 'Runs at the same time, all bots together', 'Ile przebiegów naraz, wszystkie boty łącznie', { min: 1, max: 6, global: true }),
   budgetStopPct: def('agent', 'int', 90, 'Ask before starting a run when Claude usage is above this % (100 = never ask)', 'Pytaj przed startem, gdy zużycie limitu Claude przekracza ten % (100 = nigdy)', { min: 1, max: 100, global: true }),
+  hostPath: def('agent', 'text', '', 'Host directory new sessions work in (empty: a sandbox of their own)', 'Katalog na hoście, w którym pracują nowe sesje (puste: własny sandbox)', { max: 500 }),
+  hostAccess: def('agent', 'enum', 'read-write', 'Access to that host directory', 'Dostęp do tego katalogu na hoście', { choices: ['read-write', 'read-only'] }),
   persona: def('agent', 'text', '', 'Extra system prompt for this bot', 'Dodatkowy system prompt dla tego bota', { long: true, max: 4000 }),
   // tools
   toolExec: def('tools', 'enum', 'allow', 'Run commands inside the sandbox', 'Komendy wewnątrz sandboxa', { choices: TOOL }),
@@ -85,8 +86,10 @@ function coerce(key, value) {
 }
 
 class Settings {
-  constructor({ file, config }) {
+  // validators: extra checks that need the rest of the app, key -> fn(value)
+  constructor({ file, config, validators = {} }) {
     this.file = file;
+    this.validators = validators;
     this.base = this._clean(config.settings, 'config.json settings');
     this.botBase = Object.fromEntries(config.bots.map(b => [b.name, this._clean(b.settings, `config.json bots.${b.name}.settings`)]));
     let saved = {};
@@ -122,6 +125,7 @@ class Settings {
   // scope: 'global' or a bot name
   set(key, value, scope = 'global') {
     const v = coerce(key, value);
+    if (v !== '') this.validators[key]?.(v);
     this._layer(key, scope)[key] = v;
     this._save();
     return v;

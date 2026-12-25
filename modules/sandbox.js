@@ -3,11 +3,12 @@
 // files, jobs, network mode and lifetime.
 const path = require('node:path');
 const ui = require('../src/ui');
+const { tilde } = require('../src/hostpath');
 
 const { text, small, sep, row, button, option, select, card, show, desc, code, plain, clip, fence, ago, bytes } = ui;
 const PAGE = 6;
 const LANGS = {
-  bash: ['sh', f => `bash ${f}`], python: ['py', f => `python3 ${f}`], node: ['mjs', f => `node ${f}`], go: ['go', f => `go run ${f}`],
+  bash: ['sh', f => `bash ${f}`], python: ['py', f => `PYTHONPATH=. python3 ${f}`], node: ['mjs', f => `node ${f}`], go: ['go', f => `go run ${f}`],
   c: ['c', f => `gcc -Wall -o /tmp/a.out ${f} && /tmp/a.out`],
 };
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -60,7 +61,7 @@ async function runCode(i, ctx, { id, lang, src }) {
   const key = remember(runs, r);
   await i.reply(resultCard(ctx, key, r, true));
   const [ext, cmd] = LANGS[lang];
-  const file = `.run/main.${ext}`;
+  const file = path.join(ctx.sandboxes.home(box.id), '.run', `main.${ext}`); // not among the project's files
   try {
     await ctx.sandboxes.writeFile(box.id, file, src);
     r.res = await ctx.sandboxes.exec(box.id, { command: cmd(file), signal: r.ctl.signal });
@@ -80,7 +81,8 @@ async function panel(ctx, id) {
   const net = (live?.netLog || []).slice(-5).map(e => `${e.ok ? '✓' : '✕'} ${e.host}${e.ok ? '' : ` (${e.why})`}`).join('\n');
   return card([
     text(`### ${plain(b.name) || 'Sandbox'}`),
-    small(`${code(id)} · ${live?.pid ? L('running', 'działa') : L('stopped', 'zatrzymany')} · ${bytes(size)} · ${ago(b.lastUsedAt)}\n${code(ctx.sandboxes.work(id), 180)}`),
+    b.host && text(`**${L('Host directory', 'Katalog na hoście')}** ${code(tilde(b.host.path), 200)}${b.host.ro ? ` · ${L('read-only', 'tylko odczyt')}` : ''}`),
+    small(`${code(id)} · ${live?.pid ? L('running', 'działa') : L('stopped', 'zatrzymany')} ${b.host ? '' : ` · ${bytes(size)}`} · ${ago(b.lastUsedAt)}${b.host ? '' : `\n${code(ctx.sandboxes.work(id), 180)}`}`),
     jobs.length > 0 && text(jobs.slice(-6).map(j => `${j.active ? '▸' : '·'} **${j.name}** ${code(j.command, 80)}${j.port ? ` → http://127.0.0.1:${j.port}` : ''}`).join('\n')),
     net && text(fence(clip(net, 600))),
     sep(),
@@ -184,7 +186,8 @@ const actions = {
     const b = ctx.sandboxes.meta(id);
     const used = ctx.sessions.list({ limit: Infinity }).filter(s => s.sandboxId === id).length;
     await show(i, card([
-      text(`### ${L('Delete this sandbox and all its files?', 'Usunąć ten sandbox i wszystkie jego pliki?')}\n${plain(b.name)} ${code(id)} · ${bytes(await ctx.sandboxes.size(id))}`),
+      text(b.host ? `### ${L('Delete this sandbox?', 'Usunąć ten sandbox?')}\n${L('The files stay', 'Pliki zostają')}: ${code(tilde(b.host.path), 200)}`
+        : `### ${L('Delete this sandbox and all its files?', 'Usunąć ten sandbox i wszystkie jego pliki?')}\n${plain(b.name)} ${code(id)} · ${bytes(await ctx.sandboxes.size(id))}`),
       used > 0 && small(L(`${used} session(s) use it; they will continue in an empty one.`, `Korzysta z niego ${used} sesji; będą kontynuowane w pustym.`)),
       row(button(L('Delete', 'Usuń'), `sandbox:delok:${id}`, 'danger'), button(L('Cancel', 'Anuluj'), `sandbox:open:${id}`)),
     ], { color: ctx.settings.get('dangerColor', { bot: ctx.bot }) }));

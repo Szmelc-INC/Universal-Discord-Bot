@@ -7,6 +7,8 @@ const ui = require('./ui');
 const cards = require('./cards');
 const { newId } = require('./store');
 const { systemPrompt } = require('./agent');
+const { engineOf } = require('./models');
+const { tilde } = require('./hostpath');
 
 const { clip, oneLine, code, plain, lang } = ui;
 const ASK_MS = 30 * 60e3;
@@ -26,7 +28,7 @@ async function download(att) {
 // Short summary of earlier turns, newest first until the budget is used up.
 // Built without a model call, so a continued session costs a few thousand
 // tokens instead of re-caching the whole transcript.
-function handoff(s, { maxChars, tree = [] }) {
+function handoff(s, { maxChars, tree = [], recall = true }) {
   const past = s.turns.filter(t => t.status !== 'queued' && t.status !== 'running');
   if (!past.length) return '';
   const cut = (x, n) => { x = String(x || '').trim(); return x.length <= n ? x : `${x.slice(0, n * 0.6)}\n[...]\n${x.slice(-n * 0.4)}`; };
@@ -41,12 +43,13 @@ function handoff(s, { maxChars, tree = [] }) {
     out.unshift(block);
   }
   const skipped = past.length - out.length;
-  return `<handoff>\nYou are continuing session ${s.id}. Your context was cleared on purpose to save tokens; this is a shortened record.${skipped ? ` ${skipped} older turn(s) are left out.` : ''} The history tool returns the full text of any turn.\n\n${out.join('\n\n')}\n\n${clip(files, maxChars / 4)}\n</handoff>\n\n`;
+  return `<handoff>\nYou are continuing session ${s.id}. Your context was cleared on purpose to save tokens; this is a shortened record.${skipped ? ` ${skipped} older turn(s) are left out.` : ''}${recall ? ' The history tool returns the full text of any turn.' : ''}\n\n${out.join('\n\n')}\n\n${clip(files, maxChars / 4)}\n</handoff>\n\n`;
 }
 
 class Harness {
-  constructor({ settings, sessions, sandboxes, runAgent, budget = async () => null, log = () => {}, tickMs = 500 }) {
-    Object.assign(this, { settings, sessions, sandboxes, runAgent, budget, log, tickMs });
+  // engines: { claude(run), wrapi(run) }, same contract (see agent.js)
+  constructor({ settings, sessions, sandboxes, engines, models, hostPaths, budget = async () => null, log = () => {}, tickMs = 500 }) {
+    Object.assign(this, { settings, sessions, sandboxes, engines, models, hostPaths, budget, log, tickMs });
     this.queue = [];
     this.running = new Map(); // session id -> run
     this.pending = new Map(); // pid -> waiting question/approval
@@ -65,7 +68,7 @@ class Harness {
 
   // Starts a session, or a new turn when sessionId is given. Resolves as soon
   // as the live card is up; run.done resolves with the finished turn.
-  async submit({ surface, prompt, files = [], sessionId, turnRef, sandboxId, quoted, replyTo, overrides = {}, notes = [] }) {
+  async submit({ surface, prompt, files = [], sessionId, turnRef, sandboxId, quoted, replyTo, overrides = {}, notes = [], hostPath, hostAccess }) {
     prompt = String(prompt || '').trim();
     if (!prompt && !files.length) throw new Error('empty prompt');
     if (!prompt) prompt = 'Look at the attached files.';
@@ -77,7 +80,7 @@ class Harness {
       if (!this.sandboxes.has(s.sandboxId)) s.sandboxId = this.sandboxes.create({ bot: s.bot, name: clip(s.title, 48) }).id;
     } else {
       if (sandboxId) this.sandboxes.meta(sandboxId);
-      const box = sandboxId || this.sandboxes.create({ bot: surface.bot, name: clip(oneLine(prompt), 48) }).id;
+      const box = sandboxId || this.sandboxes.create({ bot: surface.bot, name: clip(oneLine(prompt), 48), host: this._where(surface.bot, hostPath, hostAccess) }).id;
       s = this.sessions.create({ bot: surface.bot, sandboxId: box, channelId: surface.channelId, title: clip(oneLine(prompt), 80), overrides });
     }
 
@@ -106,6 +109,14 @@ class Harness {
     this.queue.push(run);
     this._pump();
     return run;
+  }
+
+  // Host directory for a new session: asked for, else the setting, else none.
+  // "-" means "a sandbox of its own" even when the setting names a directory.
+  _where(bot, asked, access) {
+    const dir = asked || this.settings.get('hostPath', { bot });
+    if (!dir || dir === '-') return null;
+    return { path: this.hostPaths.resolve(dir), ro: (access || this.settings.get('hostAccess', { bot })) === 'read-only' };
   }
 
   link(run, id) { if (id) this.sessions.link(id, run.s.id, run.turn.n); }
@@ -172,7 +183,8 @@ class Harness {
     const prev = s.turns.at(-2);
     if (!prev) return 'new';
     const mode = this.opt('continueMode', s);
-    if (mode === 'clear' || !s.sdkSessionId) return 'clear';
+    // Only a Claude transcript that includes the previous turn can be resumed.
+    if (mode === 'clear' || !s.sdkSessionId || prev.engine !== 'claude' || engineOf(this.opt('model', s)) !== 'claude') return 'clear';
     if (mode === 'resume') return 'resume';
     const warm = Date.now() - Date.parse(s.lastRunAt || 0) < this.opt('resumeWindowMin', s) * 60e3;
     return warm && prev.modelSetting === this.opt('model', s) ? 'resume' : 'clear';
@@ -181,7 +193,16 @@ class Harness {
   async _execute(run) {
     const { s, turn } = run;
     const L = this.L(s.bot);
-    const usage = await this.budget();
+    const engine = engineOf(run.model);
+    turn.engine = engine;
+    const host = this.sandboxes.host(s.sandboxId);
+    if (engine === 'wrapi' && host && !run.model.startsWith('wrapi:chain/') && !this.sandboxes.meta(s.sandboxId).webOk) {
+      const go = await this._approve(run, L('Send this directory to web AIs?', 'Wysyłać ten katalog do webowych AI?'),
+        `${code(tilde(host.path), 200)}\n${L('WRAPI models run on other companies\' sites (ChatGPT, Google, DeepAI, …). They will see whatever files they read. Files that look like secrets are left out.', 'Modele WRAPI działają na stronach innych firm (ChatGPT, Google, DeepAI, …). Zobaczą każdy plik, który przeczytają. Pliki wyglądające na sekrety są pomijane.')}`, L('Allow for this directory', 'Pozwól dla tego katalogu'));
+      if (!go) return { ok: false, error: 'aborted', text: '' };
+      this.sandboxes.patch(s.sandboxId, { webOk: true });
+    }
+    const usage = engine === 'claude' ? await this.budget() : null;
     const limit = this.settings.get('budgetStopPct');
     if (usage && limit < 100 && Math.max(usage.d7, usage.h5) >= limit) {
       const go = await this._approve(run, L('Claude usage is high', 'Wysokie zużycie Claude'), `7d **${Math.round(usage.d7)}%** · 5h **${Math.round(usage.h5)}%**`, L('Run anyway', 'Odpal mimo to'));
@@ -211,19 +232,22 @@ class Harness {
       turn.mode = mode;
       const tree = mode === 'clear' ? await this.sandboxes.tree(s.sandboxId).catch(() => []) : [];
       const prompt = [
-        mode === 'clear' && handoff(s, { maxChars: this.opt('handoffChars', s), tree }),
+        mode === 'clear' && handoff(s, { maxChars: engine === 'wrapi' ? Math.min(3000, this.opt('handoffChars', s)) : this.opt('handoffChars', s), tree, recall: engine === 'claude' }),
         turn.turnRef && `(The owner is replying to turn ${turn.turnRef}, not to the latest one.)\n\n`,
         turn.quoted && `The owner is replying to this earlier message:\n<quoted>\n${turn.quoted}\n</quoted>\n\n`,
         turn.files && `Attached files (read-only):\n${turn.files.join('\n')}\n\n`,
         turn.user,
       ].filter(Boolean).join('');
       if (run.ctl.signal.aborted) return { ok: false, error: 'aborted', text: '' }; // stopped while preparing
-      return this.runAgent({
+      const persona = this.opt('persona', s);
+      const locale = this.settings.get('locale', { bot: s.bot });
+      return this.engines[engine]({
+        work: this.sandboxes.work(s.sandboxId), inbox: this.sandboxes.inbox(s.sandboxId), files: !!turn.files, readOnly: !!host?.ro, timeoutMin: this.opt('runTimeoutMin', s), persona, locale,
         id: s.sandboxId, box: this.sandboxes, cwd: this.sandboxes.dir(s.sandboxId), prompt, resume: mode === 'resume' ? s.sdkSessionId : null,
-        model: run.model, effort: run.effort, maxTurns: this.opt('maxTurns', s), signal: run.ctl.signal,
+        model: run.model, effort: this.models.effort(run.model, run.effort), maxTurns: this.opt('maxTurns', s), signal: run.ctl.signal,
         system: systemPrompt({
-          label: this.label?.(s.bot) || s.bot, persona: this.opt('persona', s), work: this.sandboxes.work(s.sandboxId), inbox: this.sandboxes.inbox(s.sandboxId),
-          netMode: this.sandboxes.netMode(s.sandboxId), locale: this.settings.get('locale', { bot: s.bot }),
+          label: this.label?.(s.bot) || s.bot, persona, host, work: this.sandboxes.work(s.sandboxId), inbox: this.sandboxes.inbox(s.sandboxId),
+          netMode: this.sandboxes.netMode(s.sandboxId), locale,
         }),
         policy: tool => this._policy(s, tool),
         approve: (tool, input) => this._approve(run, `${L('Allow', 'Pozwolić na')} ${plain(tool.replace(/^mcp__\w+?__/, ''))}?`, ui.fence(clip(input.command || input.url || input.query || JSON.stringify(input, null, 2), 1500))),

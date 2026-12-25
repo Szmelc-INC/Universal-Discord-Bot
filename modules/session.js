@@ -4,11 +4,13 @@
 const ui = require('../src/ui');
 const { overridesFrom } = require('../src/app');
 const { SCHEMA } = require('../src/settings');
+const { tilde } = require('../src/hostpath');
+const { engineOf } = require('../src/models');
+const { modelSelects, modelOptions, suggestModels, suggestPaths } = require('./_lib/pickers');
 
 const { text, small, sep, row, button, option, select, card, show, desc, code, plain, clip, ago } = ui;
 const PAGE = 6;
 const choices = list => list.map(v => ({ name: v, value: v }));
-const MODELS = SCHEMA.model.suggest;
 const EFFORTS = SCHEMA.effort.choices;
 
 const colorOf = ctx => ctx.settings.get('accentColor', { bot: ctx.bot });
@@ -24,8 +26,9 @@ function promptModal(ctx, { id, title, full, sandbox }) {
   const { L } = ctx;
   return ui.modal(id, title,
     ui.field(L('What should be done?', 'Co zrobić?'), ui.input('prompt', { long: true })),
-    full && ui.field('Model', ui.pick('model', MODELS.map(m => option(m, m)), { placeholder: ctx.settings.get('model', { bot: ctx.bot }) })),
+    full && ui.field('Model', ui.pick('model', modelOptions(ctx), { placeholder: ctx.models.get(ctx.settings.get('model', { bot: ctx.bot })).label })),
     full && ui.field('Effort', ui.pick('effort', EFFORTS.map(m => option(m, m)), { placeholder: ctx.settings.get('effort', { bot: ctx.bot }) })),
+    full && !sandbox && ui.field(L('Host directory (optional)', 'Katalog na hoście (opcjonalnie)'), ui.input('path', { required: false, placeholder: '~/Projects-5/…', value: ctx.settings.get('hostPath', { bot: ctx.bot }) || undefined, max: 500 })),
     ui.field(L('Files', 'Pliki'), ui.upload('files'), sandbox ? `sandbox ${sandbox}` : undefined));
 }
 
@@ -42,15 +45,17 @@ function panel(ctx, s) {
   const val = k => s.overrides[k] ?? ctx.settings.get(k, { bot: s.bot });
   const last = s.turns.at(-1);
   const cost = s.turns.reduce((a, t) => a + (t.usage ? t.usage.in + t.usage.write + t.usage.out : 0), 0);
+  const model = ctx.models.get(val('model'));
+  const host = ctx.sandboxes.has(s.sandboxId) && ctx.sandboxes.host(s.sandboxId);
   const pick = (key, list, label) => select(`session:opt:${s.id}:${key}`, `${label}: ${val(key)}`, list.map(v => option(v, v, undefined, { default: v === val(key) })));
   return card([
     text(`### ${clip(plain(s.title), 200)}`),
-    small(`${code(s.id)} · ${s.bot} · ${s.status} · ${s.turns.length} ${L('turns', 'tur')} · ${ui.tokens(cost)} tok · ${ago(s.updatedAt)}\nsandbox ${code(s.sandboxId)}`),
+    small(`${code(s.id)} · ${s.bot} · ${s.status} · ${s.turns.length} ${L('turns', 'tur')} · ${ui.tokens(cost)} tok · ${ago(s.updatedAt)}\nsandbox ${code(s.sandboxId)}${host ? ` · ${code(tilde(host.path), 120)}${host.ro ? ` (${L('read-only', 'tylko odczyt')})` : ''}` : ''}`),
     last && text(ui.fence(clip(last.log?.slice(-8).join('\n') || L('no tool calls', 'bez narzędzi'), 900))),
     sep(),
-    pick('model', [...new Set([...MODELS, val('model')])], L('Model', 'Model')),
-    pick('effort', EFFORTS, L('Effort', 'Wysiłek')),
-    pick('continueMode', SCHEMA.continueMode.choices, L('On reply', 'Przy odpowiedzi')),
+    ui.section(`**Model** ${plain(model.label)}\n-# ${code(model.id)}`, button(L('Change', 'Zmień'), `session:models:${s.id}`)),
+    engineOf(model.id) === 'claude' && model.efforts.length > 0 && pick('effort', model.efforts, L('Effort', 'Wysiłek')),
+    engineOf(model.id) === 'claude' && pick('continueMode', SCHEMA.continueMode.choices, L('On reply', 'Przy odpowiedzi')),
     row(button(L('Continue', 'Kontynuuj'), `session:cont:${s.id}`, 'primary'), button(L('Stop', 'Zatrzymaj'), `session:stop:${s.id}`, 'secondary', { disabled: !['running', 'queued'].includes(s.status) }),
       button('Sandbox', `sandbox:open:${s.sandboxId}`), button(L('Export', 'Eksport'), `session:export:${s.id}`), button(L('Delete', 'Usuń'), `session:del:${s.id}`, 'danger')),
     row(button(L('All sessions', 'Wszystkie sesje'), 'session:list:0')),
@@ -86,7 +91,7 @@ const actions = {
     const one = k => i.fields.getStringSelectValues(k)?.[0];
     await begin(i, ctx, {
       title: ctx.L('New session', 'Nowa sesja'), prompt: i.fields.getTextInputValue('prompt'), files: fromDiscord(i.fields.getUploadedFiles('files')),
-      overrides: overridesFrom({ model: one('model'), effort: one('effort') }), ...(box !== '-' && { sandboxId: box }),
+      overrides: overridesFrom({ model: one('model'), effort: one('effort') }), ...(box !== '-' ? { sandboxId: box } : { hostPath: i.fields.getTextInputValue('path').trim() || '-' }),
     });
   },
 
@@ -106,6 +111,22 @@ const actions = {
     need(ctx, id);
     await i.deferUpdate();
     await ctx.harness.retry(id, await ctx.surface(i.channelId), i.message.id);
+  },
+
+  // A failed WRAPI run, repeated by a Claude model (for this session from now on).
+  async retryas(i, ctx, id, model) {
+    const s = need(ctx, id);
+    Object.assign(s.overrides, overridesFrom({ model }));
+    await actions.retry(i, ctx, id);
+  },
+
+  async models(i, ctx, id) {
+    const s = need(ctx, id);
+    const cur = s.overrides.model ?? ctx.settings.get('model', { bot: s.bot });
+    await show(i, card([
+      text(`### Model\n${plain(ctx.models.get(cur).label)} ${code(cur)}`), ...modelSelects(ctx, `session:opt:${id}:model`, cur),
+      row(button(ctx.L('Back', 'Wróć'), `session:open:${id}`)),
+    ], { color: colorOf(ctx) }));
   },
 
   async open(i, ctx, id) { await show(i, panel(ctx, need(ctx, id))); },
@@ -171,8 +192,10 @@ module.exports = {
       name: 'new', ...desc('Start a new agent session', 'Zacznij nową sesję agenta'),
       options: [
         { type: 3, name: 'prompt', ...desc('What to do (empty opens a form)', 'Co zrobić (puste otwiera formularz)'), max_length: 4000 },
-        { type: 3, name: 'model', ...desc('Model for this session', 'Model dla tej sesji'), choices: choices(MODELS) },
+        { type: 3, name: 'model', ...desc('Any Claude model or WRAPI site', 'Dowolny model Claude albo strona WRAPI'), autocomplete: true },
         { type: 3, name: 'effort', ...desc('Reasoning effort', 'Wysiłek rozumowania'), choices: choices(EFFORTS) },
+        { type: 3, name: 'path', ...desc('Work in this host directory', 'Pracuj w tym katalogu na hoście'), autocomplete: true },
+        { type: 3, name: 'access', ...desc('Access to that directory', 'Dostęp do tego katalogu'), choices: choices(SCHEMA.hostAccess.choices) },
         { type: 3, name: 'sandbox', ...desc('Work in an existing sandbox', 'Pracuj w istniejącym sandboxie'), autocomplete: true },
         { type: 11, name: 'file', ...desc('Attach a file', 'Dołącz plik') },
       ],
@@ -192,12 +215,16 @@ module.exports = {
     return begin(i, ctx, {
       title: L('New session', 'Nowa sesja'), prompt, files: file ? fromDiscord(new Map([[0, file]])) : [],
       overrides: overridesFrom({ model: o.getString('model'), effort: o.getString('effort') }), sandboxId: o.getString('sandbox') || undefined,
+      hostPath: o.getString('path') || undefined, hostAccess: o.getString('access') || undefined,
     });
   },
 
   async autocomplete(i, ctx) {
-    const q = i.options.getFocused().toLowerCase();
-    await i.respond(ctx.sandboxes.list().filter(b => `${b.id} ${b.name}`.toLowerCase().includes(q)).slice(0, 25).map(b => ({ name: clip(`${b.id} · ${b.name || '-'}`, 100), value: b.id })));
+    const f = i.options.getFocused(true);
+    if (f.name === 'model') return i.respond(suggestModels(ctx, f.value));
+    if (f.name === 'path') return i.respond(suggestPaths(ctx, f.value));
+    const q = f.value.toLowerCase();
+    return i.respond(ctx.sandboxes.list().filter(b => `${b.id} ${b.name}`.toLowerCase().includes(q)).slice(0, 25).map(b => ({ name: clip(`${b.id} · ${b.name || '-'}`, 100), value: b.id })));
   },
 
   async components(i, ctx) {
@@ -226,9 +253,11 @@ module.exports = {
       else if (ref && !hit) quoted = await m.fetchReference().then(textOf).catch(() => undefined);
       if (!prompt && !files.length && !quoted) return;
 
+      // "cd <dir>" as the first line of a new session picks a host directory.
+      const cd = !hit && /^cd[ \t]+(\S[^\n]*)\n+([\s\S]+)$/.exec(prompt);
       const surface = await ctx.surface(m.channelId);
       try {
-        await ctx.harness.submit({ surface, prompt: prompt || (files.length ? '' : 'Look at the forwarded message.'), files, quoted, replyTo: m.id, sessionId: hit?.session.id, turnRef: hit?.turn });
+        await ctx.harness.submit({ surface, hostPath: cd?.[1], prompt: cd?.[2] || prompt || (files.length ? '' : 'Look at the forwarded message.'), files, quoted, replyTo: m.id, sessionId: hit?.session.id, turnRef: hit?.turn });
       } catch (e) {
         ctx.log(`submit failed: ${e.message}`);
         await surface.post(card([text(`### ${ctx.L('Could not start', 'Nie udało się wystartować')}\n${plain(e.message)}`)], { color: ctx.settings.get('dangerColor', { bot: ctx.bot }) }), { replyTo: m.id });

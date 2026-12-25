@@ -14,12 +14,14 @@ const ipc = require(path.join(ROOT, 'src', 'ipc'));
 const USAGE = `agentbot: control the agent Discord bots over their local socket
 
 Agent sessions (the same ones you see on Discord)
-  ask <prompt...> [--session ID] [--sandbox ID] [--file PATH]... [--model M] [--effort E] [--target T] [--wait] [--stdin]
+  ask <prompt...> [--session ID] [--sandbox ID] [--file PATH]... [--model M] [--effort E]
+      [--path DIR [--ro]] [--target T] [--wait] [--stdin]    (--path: work in a real directory)
+  models [claude|wrapi] [--refresh]
   sessions [-n N] | session <id> | session stop [id] | session rm <id> [--sandbox]
   config | config get <key> | config set <key> <value> | config reset <key>     (--bot NAME: that bot only)
 
 Sandboxes
-  sbx ls | sbx new [name] | sbx path <id> | sbx shell <id> | sbx run <id> <command...> [--timeout SEC]
+  sbx ls | sbx new [name] [--path DIR [--ro]] | sbx path <id> | sbx shell <id> | sbx run <id> <command...> [--timeout SEC]
   sbx logs <id> <job> [-n N] | sbx net <id> [off|ask|open] | sbx stop <id> | sbx rm <id>
 
 Messaging
@@ -103,13 +105,18 @@ const commands = {
   async ask(argv) {
     const { values: v, positionals: p } = opts(argv, {
       session: { type: 'string' }, sandbox: { type: 'string' }, file: { type: 'string', multiple: true }, model: { type: 'string' }, effort: { type: 'string' },
-      target: { type: 'string' }, wait: { type: 'boolean' }, stdin: { type: 'boolean' },
+      target: { type: 'string' }, wait: { type: 'boolean' }, stdin: { type: 'boolean' }, path: { type: 'string' }, ro: { type: 'boolean' },
     });
     const prompt = [p.join(' '), v.stdin ? await readStdin() : ''].filter(Boolean).join('\n\n');
     if (!prompt) die('usage: ask <prompt...> [--session ID] [--wait]');
-    const r = await call('ask', { prompt, session: v.session, sandbox: v.sandbox, target: v.target, wait: !!v.wait, files: (v.file || []).map(f => path.resolve(f)), set: { model: v.model, effort: v.effort } }, LONG);
+    const r = await call('ask', { prompt, session: v.session, sandbox: v.sandbox, target: v.target, wait: !!v.wait, path: v.path && path.resolve(v.path), ro: !!v.ro, files: (v.file || []).map(f => path.resolve(f)), set: { model: v.model, effort: v.effort } }, LONG);
     out(r, x => (v.wait ? `${x.answer || x.error}\n\n[${x.session} ${x.status} ${Math.round(x.ms / 1000)}s]` : `session ${x.session} (sandbox ${x.sandbox}) started; answer comes to Discord`));
     if (v.wait && r.status !== 'done') process.exitCode = 1;
+  },
+
+  async models(argv) {
+    const { values: v, positionals: [engine] } = opts(argv, { refresh: { type: 'boolean' } });
+    out(await call('models', { engine, refresh: !!v.refresh }, { timeoutMs: 60000 }), l => l.map(m => `${m.id.padEnd(28)} ${m.label.padEnd(36)} ${m.about}`).join('\n'));
   },
 
   async sessions(argv) {
@@ -135,11 +142,11 @@ const commands = {
   },
 
   async sbx(argv) {
-    const { values: v, positionals: [sub, id, ...rest] } = opts(argv, { timeout: { type: 'string' }, n: { type: 'string', short: 'n' } });
+    const { values: v, positionals: [sub, id, ...rest] } = opts(argv, { timeout: { type: 'string' }, n: { type: 'string', short: 'n' }, path: { type: 'string' }, ro: { type: 'boolean' } });
     const need = () => id || die(`usage: sbx ${sub} <id>`);
     switch (sub) {
-      case 'ls': return out(await call('sbx-ls', {}, LONG), l => l.map(b => `${b.id}  ${b.running ? 'running' : 'stopped'}  net=${b.netMode.padEnd(4)} ${size(b.size).padStart(7)}  ${b.lastUsedAt.slice(0, 16).replace('T', ' ')}  ${b.name}${b.jobs.filter(j => j.active).map(j => `\n        job ${j.name}${j.port ? ` http://127.0.0.1:${j.port}` : ''}: ${j.command}`).join('')}`).join('\n') || '(no sandboxes)');
-      case 'new': return out(await call('sbx-new', { name: [id, ...rest].filter(Boolean).join(' ') }), b => b.id);
+      case 'ls': return out(await call('sbx-ls', {}, LONG), l => l.map(b => `${b.id}  ${b.running ? 'running' : 'stopped'}  net=${b.netMode.padEnd(4)} ${size(b.size).padStart(7)}  ${b.lastUsedAt.slice(0, 16).replace('T', ' ')}  ${b.name}${b.host ? `  ${b.host.path}${b.host.ro ? ' (read-only)' : ''}` : ''}${b.jobs.filter(j => j.active).map(j => `\n        job ${j.name}${j.port ? ` http://127.0.0.1:${j.port}` : ''}: ${j.command}`).join('')}`).join('\n') || '(no sandboxes)');
+      case 'new': return out(await call('sbx-new', { name: [id, ...rest].filter(Boolean).join(' '), path: v.path && path.resolve(v.path), ro: !!v.ro }), b => b.id);
       case 'path': { need(); const b = (await call('sbx-ls', {}, LONG)).find(x => x.id === id); return b ? console.log(b.path) : die(`no sandbox ${id}`); }
       case 'shell': {
         need();

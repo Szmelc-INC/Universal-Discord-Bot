@@ -9,6 +9,8 @@ async function panel(ctx) {
   const { L } = ctx;
   const s = await ctx.app.status();
   const runs = [...ctx.harness.running.values()];
+  const sites = ctx.models.list('wrapi').filter(m => m.status);
+  const cooling = sites.filter(m => m.status !== 'ok');
   return card([
     text(`### ${L('Status', 'Status')}`),
     text(s.bots.map(b => `**${plain(b.tag)}** ${code(b.model)} · ${b.wsPingMs < 0 ? '–' : `${b.wsPingMs} ms`}${b.messageContentIntent ? '' : ` · ${L('no message content intent', 'brak intentu treści')}`}`).join('\n')),
@@ -16,6 +18,7 @@ async function panel(ctx) {
     sep(),
     text(`**${L('Runs', 'Przebiegi')}** ${runs.length}/${ctx.settings.get('maxConcurrent')} · ${L('queued', 'w kolejce')} ${s.harness.queued} · ${L('sessions', 'sesje')} ${s.harness.sessions}\n${runs.map(r => `▸ ${code(r.s.id)} ${clip(plain(r.s.title), 60)} · <t:${Math.floor(r.live.at / 1000)}:R>`).join('\n')}`.trim()),
     text(`**${L('Sandboxes', 'Sandboxy')}** ${s.sandboxes.running} ${L('running', 'działa')} / ${s.sandboxes.total}`),
+    sites.length > 0 && text(`**WRAPI** ${sites.length - cooling.length} ${L('sites ready', 'stron gotowych')}${cooling.length ? ` · ${L('resting', 'odpoczywa')}: ${cooling.map(m => plain(m.label)).join(', ').slice(0, 300)}` : ''}`),
     s.budget && text(`**Claude**\n5h ${bar(s.budget.h5)}\n7d ${bar(s.budget.d7)}\n-# ${clip(plain(s.budget.reason), 200)}${s.budget.stale ? ` · ${L('old data', 'stare dane')}` : ''}`),
     sep(),
     row(button(L('Refresh', 'Odśwież'), 'status:refresh', 'primary'), button(L('Sessions', 'Sesje'), 'session:list:0'), button(L('Sandboxes', 'Sandboxy'), 'sandbox:list:0'), button(L('Settings', 'Ustawienia'), 'config:g:agent:bot')),
