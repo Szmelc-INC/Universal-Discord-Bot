@@ -639,7 +639,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
   // Unlike the owner's sandboxes nothing survives a restart of the bot: while it
   // was away nobody watched. Only containers with our label are touched.
   async recover() {
-    const r = await this._podman(['ps', '-a', '--filter', `label=agentbot.bot=${this.tag}`, '--format', '{{index .Labels "agentbot.box"}}']);
+    const r = await this._podman(['ps', '-a', '--filter', `label=agentbot.bot=${this.tag}`, '--format', '{{.Label "agentbot.box"}}']);
     if (r.code !== 0) throw new Error(`podman: ${r.stderr.trim().slice(0, 200)}`);
     const ids = new Set(r.stdout.split('\n').filter(x => ID.test(x)));
     for (const id of ids) await systemctl('stop', slice(id));
