@@ -255,6 +255,7 @@ async function startSession(i, ctx, id, prompt, quoted) {
 const all = (cap, ...names) => Object.fromEntries(names.map(n => [n, cap]));
 
 module.exports = {
+  runCode, // for the message menu in modules/tools.js
   name: 'sandbox',
   description: 'Isolated sandboxes: run code, browse files, manage jobs and network',
   access: {
