@@ -30,6 +30,9 @@ const CREWS = {
   summarize: ['shortens a text', 'streszcza tekst'],
   translate: ['translates a text', 'tłumaczy tekst'],
 };
+// What guests may name (Models.forGuests). Only chains that take a question and
+// give an answer: others work on a directory, never end, or are the owner's own.
+const GUEST_CHAINS = new Set(['council', 'debate', 'research', 'critique', 'refine', 'verify', 'summarize', 'translate', 'plan', 'draft'].map(c => `wrapi:chain/${c}`));
 const HIDDEN = new Set(['meta-ai']); // a personal WhatsApp account, not a worker
 
 const engineOf = id => (String(id).startsWith('wrapi:') ? 'wrapi' : 'claude');
@@ -61,6 +64,7 @@ async function wrapiSites(url) {
     const chain = /^chain\//.test(m.id);
     return {
       id: `wrapi:${m.id}`, label: chain ? `Crew: ${m.id.slice(6)}` : w.label || m.id, engine: 'wrapi', efforts: [], status: chain ? '' : w.status || '',
+      login: !(w.login_url === '' && w.login_hint === ''), // works through an account of the owner; also when the server does not say
       about: chain ? CREWS[m.id.slice(6)]?.[0] || w.about || 'WRAPI chain' : [w.status, w.avg_ms && `~${Math.round(w.avg_ms / 1000)} s`].filter(Boolean).join(' · '),
       ...(chain && CREWS[m.id.slice(6)] && { aboutPl: CREWS[m.id.slice(6)][1] }),
     };
@@ -90,6 +94,14 @@ class Models {
 
   list(engine) { this.refresh().catch(() => {}); return [...this.claude, ...AUTO, ...this.sites].filter(m => !engine || m.engine === engine); }
   get(id) { return [...this.claude, ...AUTO, ...this.sites].find(m => m.id === id) || { id, label: id, about: '', engine: engineOf(id), efforts: engineOf(id) === 'claude' ? EFFORTS : [] }; }
+  // Allowlist, on top of capabilities: automatic choice, the chains above, and
+  // sites the catalog knows to need no login. Without a catalog only automatic.
+  forGuests(id) {
+    if (AUTO.some(m => m.id === id)) return true;
+    const known = this.sites.find(m => m.id === id);
+    return !!known && (id.startsWith('wrapi:chain/') ? GUEST_CHAINS.has(id) : known.login === false);
+  }
+
   search(q, limit = 25) {
     q = q.toLowerCase();
     return this.list().filter(m => `${m.id} ${m.label} ${m.about}`.toLowerCase().includes(q)).slice(0, limit);
@@ -103,4 +115,4 @@ class Models {
   }
 }
 
-module.exports = { Models, claudeModels, wrapiSites, engineOf, AUTO, EFFORTS };
+module.exports = { Models, claudeModels, wrapiSites, engineOf, AUTO, EFFORTS, GUEST_CHAINS };

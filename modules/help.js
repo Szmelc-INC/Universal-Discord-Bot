@@ -14,11 +14,12 @@ const TOPICS = {
 
 function commandLines(ctx, actor) {
   const local = c => (ctx.settings.get('locale', { bot: ctx.bot }) === 'pl' && c.description_localizations?.pl) || c.description;
-  const title = c => (c.type > 1 ? ctx.L(c.name, c.name_localizations?.pl) : `/${c.name}`);
   const usable = c => actor.owner || (ctx.needs(c.name) && actor.can(ctx.needs(c.name)));
   return ctx.core.commands().filter(usable).sort((a, b) => a.name.localeCompare(b.name)).map(c => {
     const subs = (c.options || []).filter(o => o.type === 1).map(o => o.name);
-    return `**${title(c)}** ${local(c) || ctx.L('(right-click a message or person → Apps)', '(prawy klik na wiadomości lub osobie → Aplikacje)')}${subs.length ? `\n-# ${subs.join(' · ')}` : ''}`;
+    if (c.type === 2) return `**${c.name}** · ${ctx.L('right-click a person → Apps', 'prawy klik na osobie → Aplikacje')}`;
+    if (c.type === 3) return `**${c.name}** · ${ctx.L('right-click a message → Apps', 'prawy klik na wiadomości → Aplikacje')}`;
+    return `**/${c.name}** ${local(c)}${subs.length ? `\n-# ${subs.join(' · ')}` : ''}`;
   }).join('\n');
 }
 

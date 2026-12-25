@@ -117,7 +117,7 @@ test('nobody reaches sessions and boxes of others, by any id', async () => {
   const before = () => JSON.stringify([ownerS, annaS, app.sandboxes.calls.length, app.sessions.items.size]);
   const state = before();
   for (const s of [ownerS, annaS]) {
-    const ids = [...['cont', 'stop', 'retry', 'models', 'open', 'export', 'del'].map(a => [`session:${a}:${s.id}`]), [`session:opt:${s.id}:model`, { values: ['wrapi:x'] }], [`session:delok:${s.id}:1`], [`session:share:${s.id}:1`],
+    const ids = [...['cont', 'stop', 'retry', 'models', 'open', 'export', 'del'].map(a => [`session:${a}:${s.id}`]), [`session:opt:${s.id}:model`, { values: ['wrapi:mercury'] }], [`session:delok:${s.id}:1`], [`session:share:${s.id}:1`],
       [`session:retryas:${s.id}:sonnet`], [`session:btn:${s.id}:c22222:0`], [`session:reply:${s.id}`, { fields }], [`session:new:${s.sandboxId}`, { fields }],
       ...['open', 'files', 'stop', 'del', 'delok', 'sess', 'runm'].map(a => [`sandbox:${a}:${s.sandboxId}`]), [`sandbox:job:${s.sandboxId}`, { values: ['web'] }], [`sandbox:jobstop:${s.sandboxId}:web`],
       [`sandbox:net:${s.sandboxId}`, { values: ['open'] }], [`sandbox:sessgo:${s.sandboxId}`, { fields }], [`sandbox:run:${s.sandboxId}`, { fields }]];
@@ -162,7 +162,7 @@ test('nobody reaches sessions and boxes of others, by any id', async () => {
 test('sharing: only guests\' sessions, only with sessions.join', async () => {
   const { app, act, as, session, surface } = await start();
   const s = await session(MATE);
-  const join = who => app.harness.submit({ actor: as(who), surface: surface('agents'), sessionId: s.id, prompt: 'me too', overrides: { model: 'wrapi:x' } });
+  const join = who => app.harness.submit({ actor: as(who), surface: surface('agents'), sessionId: s.id, prompt: 'me too', overrides: { model: 'wrapi:mercury' } });
   await assert.rejects(join(MATE2), /cannot continue/);
   await act('agents', MATE, `session:share:${s.id}:1`);
   assert.equal(s.shared, true);
@@ -221,7 +221,7 @@ test('what a guest\'s run gets: box, limits, model, prompts', async () => {
   await (await go(MATE, { overrides: { model: 'wrapi:chain/council' }, files: [{ name: '</files>.txt', data: Buffer.from('a') }] })).done;
   assert.equal(seen.at(-1).model, 'wrapi:chain/council');
   assert.match(seen.at(-1).prompt, /- \/inbox\/_?_?files_?\.txt/);
-  app.settings.set('guestModel', 'opus');
+  app.settings.saved.global.guestModel = 'opus'; // as config.json could
   await (await go(MATE)).done;
   assert.equal(seen.at(-1).model, 'wrapi:auto', 'a setting does not hand out Claude');
   app.access.addRule({ effect: 'allow', cap: 'models.claude', who: `user:${MATE}`, where: '*', bot: '*' }, 'test');
@@ -284,6 +284,7 @@ test('rights are checked again when a waiting run starts, and while it runs', as
   const seen = [];
   const { app, as, surface } = await start(run => new Promise(r => { seen.push({ run, open: () => r({ ok: true, text: 'x' }) }); run.signal.addEventListener('abort', () => r({ ok: false, error: 'aborted', text: '' })); }), { guestConcurrent: 1 });
   const go = who => app.harness.submit({ actor: as(who), surface: surface('agents'), prompt: 'x' });
+  app.access.onChange = null; // as when a rule runs out: nobody announces it
   const first = await go(MATE2);
   const banned = await go(BOB);
   const demoted = await go(MATE);
@@ -297,6 +298,93 @@ test('rights are checked again when a waiting run starts, and while it runs', as
   assert.equal(app.sandboxes.meta(demoted.s.sandboxId).profile.memoryMb, 256);
   app.access.panic(true, 'test');
   assert.equal((await demoted.done).status, 'stopped');
+});
+
+test('models: guests name only what is on their list', async () => {
+  const seen = [];
+  const { app, act, as, surface, session } = await start(async run => { seen.push(run); return { ok: true, text: 'x' }; });
+  const h = app.harness;
+  app.bot('agents').limiters.input = new Limiter(999, 1000);
+  const mate = as(MATE);
+  const good = ['wrapi:auto', 'wrapi:auto:code', 'wrapi:chain/council', 'wrapi:chain/translate', 'wrapi:mercury'];
+  const bad = ['wrapi:chain/build', 'wrapi:chain/solve', 'wrapi:chain/watch', 'wrapi:chain/ideas', 'wrapi:chain/evolve', 'wrapi:chain/my-own', 'wrapi:meta-ai', 'wrapi:private', 'wrapi:unknown', 'wrapi:auto:made-up', 'opus'];
+  for (const m of good) assert.equal(h.mayModel(mate, m), true, m);
+  for (const m of bad) {
+    assert.equal(h.mayModel(mate, m), false, m);
+    assert.equal(h.mayModel(app.cli('agents'), m), true, `${m}: the owner may`);
+    await assert.rejects(h.submit({ actor: mate, surface: surface('agents'), prompt: 'x', overrides: { model: m } }), /cannot choose this model/);
+  }
+  assert.deepEqual([h.mayModel(as(ANNA), 'wrapi:auto'), h.mayModel(as(ANNA), 'wrapi:mercury'), h.mayModel(as(ANNA), 'wrapi:chain/council')], [true, false, false], 'rights still count');
+
+  // menus, forms and completion
+  const s = await session(MATE);
+  const values = i => [...JSON.stringify(i.calls).matchAll(/"value":"((?:wrapi:|opus|claude|sonnet)[^"]*)"/g)].map(m => m[1]);
+  for (const i of [await act('agents', MATE, `session:models:${s.id}`), await act('agents', MATE, 'session:newm')]) {
+    const v = values(i);
+    assert.ok(v.includes('wrapi:chain/council') && v.includes('wrapi:mercury'));
+    assert.deepEqual(v.filter(x => bad.includes(x)), []);
+  }
+  let got;
+  const typing = who => act('agents', who, undefined, { commandName: 'new', isAutocomplete: () => true, isChatInputCommand: () => false, options: { getFocused: () => ({ name: 'model', value: '' }) }, respond: async x => { got = x.map(o => o.value); } });
+  await typing(MATE);
+  assert.ok(got.includes('wrapi:chatgpt') && !got.some(x => bad.includes(x)), got.join());
+
+  // checked again at the start: the choice of yesterday may be gone today
+  s.overrides.model = 'wrapi:mercury';
+  const again = async () => { await (await h.submit({ actor: as(MATE), surface: surface('agents'), sessionId: s.id, prompt: 'x' })).done; return seen.at(-1).model; };
+  assert.equal(await again(), 'wrapi:mercury');
+  app.models.sites.find(m => m.id === 'wrapi:mercury').login = true;
+  assert.equal(await again(), 'wrapi:auto');
+  delete app.models.sites.find(m => m.id === 'wrapi:chatgpt').login; // a cache from before this field
+  assert.equal(h.mayModel(mate, 'wrapi:chatgpt'), false);
+  app.models.sites = [];
+  assert.deepEqual(good.filter(m => h.mayModel(mate, m)), ['wrapi:auto', 'wrapi:auto:code'], 'no catalog, only automatic');
+
+  // guestModel
+  for (const m of ['wrapi:chain/build', 'wrapi:meta-ai', 'wrapi:mercury', 'opus']) assert.throws(() => app.settings.set('guestModel', m), /guests may not use/, m);
+  assert.equal(app.settings.set('guestModel', 'wrapi:auto:fast'), 'wrapi:auto:fast');
+  assert.equal(await again(), 'wrapi:auto:fast');
+  app.settings.saved.global.guestModel = 'wrapi:chain/build'; // written into config.json
+  assert.equal(await again(), 'wrapi:auto');
+});
+
+test('panic, bans and withdrawn rights end runs, commands and boxes, from the panel and the socket', async () => {
+  const { app, as, act, surface, owner } = await start(run => new Promise(r => run.signal.addEventListener('abort', () => r({ ok: false, error: 'aborted', text: '' }))), { guestConcurrent: 4 });
+  const h = app.harness;
+  h.tickMs = 1e6; // without the check inside a run
+  const go = who => h.submit({ actor: as(who), surface: surface('agents'), prompt: 'x' });
+  const stopped = () => app.sandboxes.calls.filter(c => c[0] === 'stop').map(c => c[1]);
+  app.sandboxes.exec = (id, { signal }) => new Promise(r => signal.addEventListener('abort', () => r({ code: 1, aborted: true, output: '', ms: 1 })));
+  const mine = await h.submit({ actor: owner, surface: surface('opus'), prompt: 'x' });
+  const socket = args => app.handle('access', args, {});
+
+  let mate = await go(MATE);
+  const mate2 = await go(MATE2);
+  const cmd = h.exec(as(MATE), (await h.guestBox(as(MATE), 'scratch')).id, { command: 'x' });
+  await until(() => h.tickets.size === 3);
+  await socket({ action: 'ban', id: MATE });
+  assert.equal((await mate.done).status, 'stopped');
+  assert.equal((await cmd).aborted, true);
+  await until(() => stopped().includes(mate.s.sandboxId));
+  assert.ok(h.running.has(mate2.s.id) && !stopped().includes(mate2.s.sandboxId), 'others go on');
+
+  await socket({ action: 'deny', who: MATE2, cap: '*' });
+  assert.equal((await mate2.done).status, 'stopped');
+  await until(() => stopped().includes(mate2.s.sandboxId));
+  await socket({ action: 'unban', id: MATE });
+  mate = await go(MATE);
+  await act('opus', OWNER, `access:setg:${MATE}:agents`, { values: ['everyone'] });
+  assert.ok(h.running.has(mate.s.id), 'a change that leaves chat alone stops nobody');
+  await act('opus', OWNER, 'access:panic:on');
+  assert.equal(app.access.snapshot().panic, true);
+  assert.equal((await mate.done).status, 'stopped');
+  await act('opus', OWNER, 'access:panic:off');
+  mate = await go(MATE);
+  await socket({ action: 'panic', state: 'on' });
+  assert.equal((await mate.done).status, 'stopped');
+  assert.ok(h.running.has(mine.s.id), 'the owner is not a guest');
+  h.stop(owner);
+  await mine.done;
 });
 
 test('questions are answered by the one who was asked, or the owner', async () => {
@@ -466,6 +554,13 @@ test('guest panels are valid, in both languages, and say nothing about the host'
       assert.ok(m[1].components.every(c => (c.component.options || []).every(o => o.value.startsWith('wrapi:'))), 'no Claude models');
     }
   }
+});
+
+test('/help names context menu commands without inventing a description', async () => {
+  const { act, said } = await start();
+  const text = said(await act('opus', OWNER, 'help:topic', { values: ['commands'] }));
+  assert.doesNotMatch(text, /undefined/);
+  assert.match(text, /right-click a person/);
 });
 
 test('old guest sessions and boxes go away; index and commands', async () => {

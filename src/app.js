@@ -17,6 +17,7 @@ const { createBudget } = require('./budget');
 const { Models, claudeModels, wrapiSites } = require('./models');
 const { createHostPaths } = require('./hostpath');
 const { childEnv } = require('./agent');
+const { Access } = require('./access');
 const { accessOps } = require('./access-ops');
 
 const EXIT_RESTART = 75; // systemd unit: RestartForceExitStatus=75
@@ -31,20 +32,27 @@ class App {
     this.startedAt = Date.now();
     this.inbox = new Inbox(paths.inboxFile(), { backlog: config.inbox.backlog });
     this.hostPaths = createHostPaths({ roots: config.sandbox.hostRoots, blocked: [paths.ROOT, paths.stateDir(), path.dirname(socketPath), ...(config.sandbox.root ? [config.sandbox.root] : [])] });
-    this.settings = new Settings({ file: paths.settingsFile(), config, validators: { hostPath: p => this.hostPaths.resolve(p) } });
+    this.settings = new Settings({ file: paths.settingsFile(), config, validators: {
+      hostPath: p => this.hostPaths.resolve(p),
+      guestModel: id => { if (!this.models.forGuests(id)) throw new Error(`guestModel: guests may not use ${id}. Allowed: wrapi:auto (with a tag), question-and-answer crews, sites without a login`); },
+    } });
     this.models = new Models({
       file: path.join(paths.stateDir(), 'models.json'), log,
       claude: () => (agent ? Promise.resolve([]) : claudeModels(config.claude.bin, childEnv())), wrapi: () => (agent ? Promise.resolve([]) : wrapiSites(config.wrapi.url)),
     });
     this.sessions = new SessionStore(paths.sessionsDir());
-    this.access = access || this._access();
+    this.access = access || new Access({ file: path.join(paths.stateDir(), 'access.json'), auditFile: path.join(paths.stateDir(), 'audit.jsonl'), config });
     this.sandboxes = this.boxes = sandboxes?.(this) || this._boxes();
     this.budget = createBudget(config.budget.bin);
     this.harness = new Harness({
-      settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, access: this.access, ownerId: config.ownerId, budget: this.budget, log,
+      settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, access: this.access, ownerId: config.ownerId, homeGuild: config.allowedGuilds[0], budget: this.budget, log,
       models: this.models, hostPaths: this.hostPaths,
       engines: agent ? { claude: agent, wrapi: agent } : { claude: run => runAgent(run, { claudeBin: config.claude.bin, log }), wrapi: run => runWrapi(run, { bin: config.wrapi.bin, log }) },
     });
+    // Panic, bans and withdrawn rights take effect at once, whoever changed them:
+    // the /access panel, the control socket or (within a minute) the file itself.
+    this.enforce = () => this.harness.enforce().catch(e => log(`[harness] enforce: ${e.message}`));
+    this.access.onChange = this.enforce;
     this.harness.label = name => config.bots.find(b => b.name === name)?.label;
     this.harness.surfaceFor = (name, channelId) => this.bot(this.bots.has(name) ? name : undefined).surface(channelId);
     this.bots = new Map();
@@ -55,13 +63,7 @@ class App {
     if (!this.bots.size) throw new Error('no bot has a token');
   }
 
-  // Who may do what, and where code runs. Loaded here, not at the top, so that
-  // tests can bring their own.
-  _access() {
-    const { Access } = require('./access');
-    return new Access({ file: path.join(paths.stateDir(), 'access.json'), auditFile: path.join(paths.stateDir(), 'audit.jsonl'), config: this.config });
-  }
-
+  // Loaded here, not at the top, so that tests can bring their own.
   _boxes() {
     const { Boxes } = require('./boxes');
     return new Boxes({
@@ -93,6 +95,7 @@ class App {
     let n = 0;
     this.sweeper = setInterval(() => {
       this.sandboxes.sweep().catch(e => log(`[sandbox] sweep: ${e.message}`));
+      this.enforce();
       if (n++ % 10 === 0) this.harness.sweepGuests().catch(e => log(`[harness] sweep: ${e.message}`));
     }, 60e3);
     log(`[app] ${this.bots.size} bot(s) up, control socket ${this.socketPath}`);

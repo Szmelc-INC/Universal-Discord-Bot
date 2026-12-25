@@ -146,6 +146,9 @@ wrap(author, text, { quoted: { text, from, at }, context: [{ from, at, text }], 
 - Guests: `access.take()` first, own queue (`guestConcurrent`, never takes the owner's slots), limits from the actor instead of
   `/config`, model from `guestModel` unless `models.pick`; Claude only with `models.claude`; never `hostPath`.
 - Questions and approvals of a run are answered only by its actor or the owner.
+- Models guests may name are an allowlist (`models.forGuests`): automatic choice, a fixed set of question-in/answer-out chains, and
+  sites the live catalog knows to need no login. No catalog: only automatic. `guestModel` must be on it too.
+- `access.onChange` runs `harness.enforce()`: panic, bans and lost `chat` end runs, commands and boxes at once.
 - Permissions are checked again when the run starts, not only when it was queued; a run ends when its actor loses `chat`.
 - Methods take the actor first: `own`, `ownBox`, `stop(actor, session?)`, `retry`, `remove`, `answer(actor, pid, …)`, `share`,
   `exec(actor, box, { command })` (what /run uses; counts like a run). `vet()` and `room()` say no without counting.

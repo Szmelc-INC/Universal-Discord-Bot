@@ -9,13 +9,15 @@ const toOption = (ctx, m, cur) => option(m.label, m.id, about(ctx, m), { default
 // The current model stays selectable even when it is not on the list.
 const withCurrent = (ctx, list, cur, engine) => (cur && engineOf(cur) === engine && !list.some(m => m.id === cur) ? [ctx.models.get(cur), ...list] : list);
 
-// actor: only models this person may choose. Without one (settings) all of them.
-const offered = (ctx, engine, actor) => ctx.models.list(engine).filter(m => !actor || ctx.harness.mayModel(actor, m.id));
+// allow: id => bool, which models to offer. For a person it comes from choosable().
+const any = () => true;
+const choosable = (ctx, actor) => id => ctx.harness.mayModel(actor, id);
+const offered = (ctx, engine, allow) => ctx.models.list(engine).filter(m => allow(m.id));
 
 // Three menus, so that nothing falls off Discord's limit of 25 options each.
-function modelSelects(ctx, id, cur, actor) {
-  const claude = withCurrent(ctx, offered(ctx, 'claude', actor), cur, 'claude');
-  const wrapi = withCurrent(ctx, offered(ctx, 'wrapi', actor), cur, 'wrapi');
+function modelSelects(ctx, id, cur, allow = any) {
+  const claude = withCurrent(ctx, offered(ctx, 'claude', allow), cur, 'claude');
+  const wrapi = withCurrent(ctx, offered(ctx, 'wrapi', allow), cur, 'wrapi');
   const team = m => /^wrapi:(auto|chain\/)/.test(m.id);
   return [
     ['c', 'Claude', claude],
@@ -25,18 +27,18 @@ function modelSelects(ctx, id, cur, actor) {
 }
 
 // One menu for forms: the engine this bot uses comes first.
-function modelOptions(ctx, actor) {
+function modelOptions(ctx, allow = any) {
   const first = engineOf(ctx.settings.get('model', { bot: ctx.bot }));
   const [a, b] = first === 'claude' ? ['claude', 'wrapi'] : ['wrapi', 'claude'];
-  const other = offered(ctx, b, actor).slice(0, 9);
-  return [...offered(ctx, a, actor).slice(0, 25 - other.length), ...other].map(m => toOption(ctx, m));
+  const other = offered(ctx, b, allow).slice(0, 9);
+  return [...offered(ctx, a, allow).slice(0, 25 - other.length), ...other].map(m => toOption(ctx, m));
 }
 
-const suggestModels = (ctx, q, actor) => ctx.models.search(q, Infinity).filter(m => !actor || ctx.harness.mayModel(actor, m.id)).slice(0, 25).map(m => ({ name: clip(`${m.label} · ${about(ctx, m)}`, 100), value: m.id }));
+const suggestModels = (ctx, q, allow = any) => ctx.models.search(q, Infinity).filter(m => allow(m.id)).slice(0, 25).map(m => ({ name: clip(`${m.label} · ${about(ctx, m)}`, 100), value: m.id }));
 
 function suggestPaths(ctx, q) {
   const recent = ctx.sandboxes.list().filter(b => b.host).map(b => b.host.path);
   return ctx.hostPaths.complete(q, recent.map(tilde)).filter(p => p.length <= 100).map(p => ({ name: p, value: p }));
 }
 
-module.exports = { modelSelects, modelOptions, suggestModels, suggestPaths };
+module.exports = { modelSelects, modelOptions, suggestModels, suggestPaths, choosable };

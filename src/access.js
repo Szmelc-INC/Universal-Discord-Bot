@@ -189,6 +189,7 @@ class Access {
     this.bots = new Set([...config.bots.map(b => b.name), ...Object.values(GROUPS).flatMap(g => Object.keys(g.caps))]);
     this.state = empty();
     this.broken = null; // why the file on disk is not what is in force
+    this.onChange = null; // called after every change: whoever lost their rights has to stop now
     this.lost = false;  // broken from the start: there is no last good state
     this._sync();
     this._loadUsage();
@@ -241,8 +242,11 @@ class Access {
     this._save(s);
     this.state = s;
     this.note({ ...entry, by: short(by, 40) || '?' });
+    this._changed();
     return result;
   }
+
+  _changed() { try { this.onChange?.(); } catch (e) { this.log(`[access] after a change: ${e.message}`); } }
 
   _future(until) {
     const v = checkUntil(until);
@@ -417,6 +421,7 @@ class Access {
     if (on) {
       this._sync();
       this.state = { ...this.state, panic: true }; // counts at once, even if the disk refuses the save
+      this._changed();
       if (this.lost) return true;
     }
     this._change(by, { what: 'panic', on }, s => { s.panic = on; });
