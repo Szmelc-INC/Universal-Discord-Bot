@@ -53,3 +53,4 @@ logs/
 dm-logs/
 .downloads/
 config/*.local.json
+docs/

@@ -96,7 +96,7 @@
       <div>
         <h2>Set it up</h2>
         <p>You need Linux with a systemd user session, Node.js 22.12 or newer, <code>bwrap</code>, <code>socat</code>, and <code>claude</code> already logged in.</p>
-        <p>Before you start it, set the owner, the server allowlist and your bots in <code>config.json</code>, and put the bot tokens in <code>.env</code>.</p>
+        <p>Before you start it, edit <code>config.json</code>: it ships with the maintainer as <code>ownerId</code>, so put your own user ID there, then set the server allowlist and your bots. The bot tokens go in <code>.env</code>.</p>
         <p>WRAPI is optional and only needed for its models.</p>
       </div>
       <div>
@@ -119,7 +119,7 @@ npm test</code></pre>
   <section id="cli" class="split">
     <div>
       <h2>Drive it from the terminal</h2>
-      <p>The <code>agentbot</code> command talks to the running bot over a local socket, so scripts and other agents can send messages, wait for your reply or open a sandbox. Add <code>--json</code> for raw output.</p>
+      <p>The <code>agentbot</code> command talks to the running bot over a local socket, so scripts and other agents can send messages, wait for your reply or open a sandbox. Add <code style="white-space:nowrap">--json</code> for raw output.</p>
       <p>Every sandbox command is a systemd unit, so <code>systemctl --user status 'agentbot-*'</code> shows what is running.</p>
       <p><a href="https://github.com/Szmelc-INC/Universal-Discord-Bot/blob/agent/README.md">Full CLI, architecture and socket protocol</a></p>
     </div>
