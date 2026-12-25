@@ -88,8 +88,8 @@ Module gating is `disabled_modules` first, then: **if `enabled_modules` is non-e
 whitelist**. This is a trap — `/modules enable foo` pushes `foo` into `enabled_modules`, which silently
 disables every other module. Prefer keeping `enabled_modules: []` and managing only `disabled_modules`.
 
-Per-module state lives in `config/*.json` (`reaction-roles.json`, `ollama.json`, `bot-presence.json`,
-`incwel-69.json`) and is always resolved as `path.join(__dirname, '..', 'config', ...)` — never relative to
+Per-module state lives in `config/*.json` (`reaction-roles.json`, `ollama.json`, `bot-presence.json`)
+and is always resolved as `path.join(__dirname, '..', 'config', ...)` — never relative to
 cwd, because Docker runs from a different working directory and mounts `./docker/config` over `/app/config`.
 Other runtime dirs follow the same rule: `.downloads/`, `backups/`, `dm-logs/`, `misc/responses.txt`.
 
@@ -112,8 +112,7 @@ Note `client.once('clientReady', ...)` — the current discord.js event name; `r
   `isModuleEnabled` check in the dispatcher looks up a name that does not exist as a file and passes.
 - `loadModules()` only reads `*.js` directly inside the modules folder, so moving a file into a subdirectory
   (e.g. `modules/DISABLED/`) parks it out of the loader's reach entirely, independent of `config.json`.
-- Admin-only replies use `flags: MessageFlags.Ephemeral`. The deprecated `ephemeral: true` still lingers in
-  `incwel-69.js`; use the flag form in new code.
+- Admin-only replies use `flags: MessageFlags.Ephemeral`. The `ephemeral: true` form is deprecated.
 - New modules should be documented in `MODULES.md` (categorised list + per-module usage).
 - `main.js` swallows handler errors with a bare `console.error(e)` — an exception after `deferReply()`
   leaves the interaction hanging with no user feedback; handle errors inside `execute`.
