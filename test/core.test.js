@@ -10,6 +10,8 @@ const { splitText, sinceToSnowflake } = require('../src/discord-util');
 const ipc = require('../src/ipc');
 const { Bot } = require('../src/bot');
 
+const SOCKET = process.env.AGENTBOT_SOCKET;
+
 test('policy: allowlist at both edges, denied guild wins', () => {
   const p = createPolicy(testConfig());
   assert.ok(p.acceptMessage({ authorId: OWNER, guildId: GUILD }));
@@ -29,7 +31,10 @@ test('config fails closed on bad input', () => {
   assert.throws(() => normalize({ ownerId: 'x' }), /ownerId/);
   assert.throws(() => normalize({ ownerId: OWNER, allowedGuilds: 'all' }), /array/);
   assert.throws(() => normalize({ ownerId: OWNER, allowedUsers: [123] }), /invalid id/);
+  assert.throws(() => normalize({ ownerId: OWNER, allowedUsers: [OWNER, '123456789012345678'] }), /exactly one person/);
+  assert.throws(() => normalize({ ownerId: OWNER, sandbox: { mounts: ['/home/../etc'] } }), /bad path/);
   assert.deepEqual(normalize({ ownerId: OWNER }).allowedGuilds, []);
+  assert.deepEqual(normalize({ ownerId: OWNER }).allowedUsers, [OWNER]);
 });
 
 test('util: splitText and --since parsing', () => {
@@ -59,14 +64,14 @@ test('inbox: append + backlog-first waitFor, timeout, persisted tail', async () 
 });
 
 test('bot core over the socket (no Discord): ops routing, wait-reply, target policy', async t => {
-  const bot = new Bot({ config: testConfig(), token: 'not-a-real-token', socketPath: process.env.AGENTBOT_SOCKET });
+  const bot = new Bot({ config: testConfig(), token: 'not-a-real-token', });
   assert.ok(!JSON.stringify(Object.keys(bot)).includes('_token'), 'token is not enumerable');
   await bot.loader.loadAll();
   // Minimal fake client for target resolution.
   bot.client = { user: { id: '1583437937490661438' }, users: { fetch: async () => { throw new Error('should not fetch'); } } };
-  const srv = await ipc.createServer(bot.socketPath, (op, args, meta) => bot.handle(op, args, meta));
+  const srv = await ipc.createServer(SOCKET, (op, args, meta) => bot.handle(op, args, meta));
   t.after(() => srv.close());
-  const req = (op, args, o) => ipc.request(bot.socketPath, op, args, o);
+  const req = (op, args, o) => ipc.request(SOCKET, op, args, o);
 
   assert.equal((await req('ping')).pong, true);
   const mods = await req('modules');

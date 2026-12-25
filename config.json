@@ -1,11 +1,22 @@
 {
   "ownerId": "818166724641030193",
-  "allowedUsers": ["818166724641030193"],
   "allowedGuilds": ["1510884964382806176"],
   "deniedGuilds": ["940431029037072416"],
-  "tokenLookup": ["service", "szmelc-discord", "bot", "opus"],
   "intents": { "messageContent": true },
+  "bots": {
+    "opus": { "label": "Opus", "tokenEnv": "DISCORD_TOKEN_OPUS", "settings": { "model": "opus" } },
+    "agents": {
+      "label": "Szmelc Agents",
+      "tokenEnv": "DISCORD_TOKEN_AGENTS",
+      "modules": { "disabled": ["manage"] },
+      "settings": { "model": "sonnet" }
+    }
+  },
+  "settings": {},
   "modules": { "disabled": [] },
+  "claude": { "bin": "~/.local/bin/claude" },
+  "budget": { "bin": "~/.local/bin/budget" },
+  "sandbox": { "mounts": [] },
   "sztab": { "bin": "~/.local/bin/sz", "actor": "agentbot" },
   "inbox": { "backlog": 500 }
 }
