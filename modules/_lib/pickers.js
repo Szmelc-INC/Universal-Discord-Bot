@@ -9,10 +9,13 @@ const toOption = (ctx, m, cur) => option(m.label, m.id, about(ctx, m), { default
 // The current model stays selectable even when it is not on the list.
 const withCurrent = (ctx, list, cur, engine) => (cur && engineOf(cur) === engine && !list.some(m => m.id === cur) ? [ctx.models.get(cur), ...list] : list);
 
+// actor: only models this person may choose. Without one (settings) all of them.
+const offered = (ctx, engine, actor) => ctx.models.list(engine).filter(m => !actor || ctx.harness.mayModel(actor, m.id));
+
 // Three menus, so that nothing falls off Discord's limit of 25 options each.
-function modelSelects(ctx, id, cur) {
-  const claude = withCurrent(ctx, ctx.models.list('claude'), cur, 'claude');
-  const wrapi = withCurrent(ctx, ctx.models.list('wrapi'), cur, 'wrapi');
+function modelSelects(ctx, id, cur, actor) {
+  const claude = withCurrent(ctx, offered(ctx, 'claude', actor), cur, 'claude');
+  const wrapi = withCurrent(ctx, offered(ctx, 'wrapi', actor), cur, 'wrapi');
   const team = m => /^wrapi:(auto|chain\/)/.test(m.id);
   return [
     ['c', 'Claude', claude],
@@ -22,14 +25,14 @@ function modelSelects(ctx, id, cur) {
 }
 
 // One menu for forms: the engine this bot uses comes first.
-function modelOptions(ctx) {
+function modelOptions(ctx, actor) {
   const first = engineOf(ctx.settings.get('model', { bot: ctx.bot }));
   const [a, b] = first === 'claude' ? ['claude', 'wrapi'] : ['wrapi', 'claude'];
-  const other = ctx.models.list(b).slice(0, 9);
-  return [...ctx.models.list(a).slice(0, 25 - other.length), ...other].map(m => toOption(ctx, m));
+  const other = offered(ctx, b, actor).slice(0, 9);
+  return [...offered(ctx, a, actor).slice(0, 25 - other.length), ...other].map(m => toOption(ctx, m));
 }
 
-const suggestModels = (ctx, q) => ctx.models.search(q).map(m => ({ name: clip(`${m.label} · ${about(ctx, m)}`, 100), value: m.id }));
+const suggestModels = (ctx, q, actor) => ctx.models.search(q, Infinity).filter(m => !actor || ctx.harness.mayModel(actor, m.id)).slice(0, 25).map(m => ({ name: clip(`${m.label} · ${about(ctx, m)}`, 100), value: m.id }));
 
 function suggestPaths(ctx, q) {
   const recent = ctx.sandboxes.list().filter(b => b.host).map(b => b.host.path);

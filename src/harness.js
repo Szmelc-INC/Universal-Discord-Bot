@@ -147,6 +147,8 @@ class Harness {
   // The same person as they stand now. Rights may have changed since the click.
   _fresh({ id, name, display, bot, via, place }) { return this.access.actor({ userId: id, name, display, bot, via, ...place }); }
 
+  _still({ id, bot, place: { guildId, channelId, parentId } }) { return this.access.decide({ userId: id, bot, guildId, channelId, parentId }, 'chat').allow === true; }
+
   // ---- entry points -------------------------------------------------------
 
   // Everything about a request of a guest that can be judged without counting
@@ -201,7 +203,8 @@ class Harness {
 
   // Starts a session, or a new turn when sessionId is given. Resolves as soon
   // as the live card is up; run.done resolves with the finished turn.
-  // from: who wrote the text, when that is not the actor (retry).
+  // from: who wrote the text, when that is not the actor (retry). context: async
+  // () => channel background, asked for only once the run is admitted.
   async submit({ actor, prompt, files = [], ...rest }) {
     prompt = String(prompt || '').trim();
     if (!prompt && !files.length) throw new Error('empty prompt');
@@ -250,7 +253,7 @@ class Harness {
     this.sessions.save(s);
 
     const run = {
-      s, turn, surface, replyTo, actor, guest: !actor.owner, ticket, context, ctl: new AbortController(), dirty: false, waiting: 0,
+      s, turn, surface, replyTo, actor, guest: !actor.owner, ticket, context: await context?.(), ctl: new AbortController(), dirty: false, waiting: 0,
       model: this._model(actor, s), effort: this.opt('effort', s),
       live: { phase: 'queued', at: Date.now(), text: '', tools: [], model: null },
     };
@@ -449,6 +452,7 @@ class Harness {
     let lastEdit = 0;
     let editing = false;
     const tick = setInterval(async () => {
+      if (run.guest && !run.ctl.signal.aborted && !this._still(run.actor)) run.ctl.abort(); // banned, panic, right withdrawn
       if (run.waiting && !run.guest) deadline += this.tickMs; // time spent waiting for the owner is free; guests would hold a place
       else if (Date.now() > deadline && !run.timedOut) { run.timedOut = true; run.ctl.abort(); }
       if (!run.dirty || editing || Date.now() - lastEdit < this.settings.get('liveEditMs')) return;
