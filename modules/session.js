@@ -237,6 +237,7 @@ async function background(m, ctx, actor) {
 }
 
 module.exports = {
+  textOf, writer, // for modules/_lib/task.js
   name: 'session',
   description: 'Agent sessions: DM = new session, reply = continue it',
   access: {

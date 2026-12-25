@@ -137,7 +137,7 @@ class Harness {
   }
 
   profile(actor) {
-    const { memoryMb, cpuPct, tasksMax, diskMb, execTimeoutSec } = actor.limits;
+    const { memoryMb, cpuPct, tasksMax, diskMb, execTimeoutSec } = actor.owner ? GROUPS.szmelc.limits : actor.limits; // the owner has no limits, a box needs some
     return { write: actor.can('sandbox.write'), net: actor.can('sandbox.net'), jobs: actor.can('jobs'), memoryMb, cpuPct, tasksMax, diskMb, execTimeoutSec };
   }
 

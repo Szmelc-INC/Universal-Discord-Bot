@@ -64,13 +64,14 @@ function resultCard(ctx, actor, key, r, state) {
 // command, so the source travels inside the command itself.
 const inline = (cmd, ext, src) => { const f = `/tmp/main.${ext}`; return `echo ${Buffer.from(src).toString('base64')} | base64 -d > ${f} && ${cmd(f)}`; };
 
-async function runCode(i, ctx, { id, lang, src }) {
+// foreign: not written by the owner. Then even their own click runs it in a guest box.
+async function runCode(i, ctx, { id, lang, src, foreign = false }) {
   const { harness, sandboxes } = ctx;
   const actor = ctx.actor(i);
   if (!Object.hasOwn(LANGS, lang)) throw new Error('unknown language');
   if (!actor.owner && src.length > actor.limits.promptChars) throw new Refusal(`${ctx.L('Too long. Your limit', 'Za długie. Twój limit')}: ${actor.limits.promptChars}`);
   harness.room(actor, true);
-  const box = id !== '-' ? own(i, ctx, id) : actor.owner ? sandboxes.scratch() : await harness.guestBox(actor, 'scratch', { reuse: true });
+  const box = id !== '-' ? own(i, ctx, id) : actor.owner && !foreign ? sandboxes.scratch() : await harness.guestBox(actor, 'scratch', { reuse: true });
   const r = { id: box.id, lang, src, ctl: new AbortController() };
   const key = remember(runs, actor, r);
   const kept = runs.get(key);
@@ -255,6 +256,7 @@ async function startSession(i, ctx, id, prompt, quoted) {
 const all = (cap, ...names) => Object.fromEntries(names.map(n => [n, cap]));
 
 module.exports = {
+  runCode, // for the message menu in modules/tools.js
   name: 'sandbox',
   description: 'Isolated sandboxes: run code, browse files, manage jobs and network',
   access: {

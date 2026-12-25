@@ -382,10 +382,11 @@ class Bot {
     return {
       bot: this.name,
       channelId: channel.id,
-      post: async (payload, { replyTo, ping = false } = {}) => {
+      // mention: the one user whose <@id> in the payload may ping
+      post: async (payload, { replyTo, ping = false, mention } = {}) => {
         const msg = await channel.send({
           ...payload,
-          allowedMentions: { parse: [], repliedUser: ping },
+          allowedMentions: { parse: [], repliedUser: ping, ...(mention && { users: [mention] }) },
           ...(replyTo && { reply: { messageReference: replyTo, failIfNotExists: false } }),
         });
         return msg.id;
