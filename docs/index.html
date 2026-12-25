@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Universal Discord Bot: modular Node.js bot</title>
+<meta name="description" content="A self-hosted Discord bot in Node.js where every feature is one file you can switch on, off or reload while it runs.">
+<meta property="og:title" content="Universal Discord Bot">
+<meta property="og:description" content="A self-hosted Discord bot where every feature is one file.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://szmelc-inc.github.io/Universal-Discord-Bot/">
+<meta name="theme-color" content="#0b0b0b">
+<link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+<link rel="preload" href="assets/grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" type="module"></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="wrap top">
+  <a class="brand" href="./">Universal Discord Bot</a>
+  <a href="https://github.com/Szmelc-INC/Universal-Discord-Bot">GitHub</a>
+</header>
+<nav class="branches" aria-label="Branches">
+  <ul class="wrap">
+    <li><a href="./" aria-current="page"><b>main</b><span>Node.js bot</span></a></li>
+    <li><a href="legacy/"><b>legacy</b><span>Python bot</span></a></li>
+    <li><a href="agent/"><b>agent</b><span>Agent framework</span></a></li>
+  </ul>
+</nav>
+
+<main id="content" class="wrap">
+  <section class="hero split">
+    <div>
+      <h1>A Discord bot where every feature is one file</h1>
+      <p class="lead">Host it yourself, keep the modules you want and delete the rest. Switch them on, off or reload them from Discord while the bot keeps running.</p>
+      <div class="actions">
+        <a class="btn primary" href="#setup">Set it up</a>
+        <a class="btn" href="#commands">Browse commands</a>
+      </div>
+    </div>
+    <figure class="code" data-copy>
+      <figcaption>modules/ping.js, a complete module</figcaption>
+<pre tabindex="0"><code>const { SlashCommandBuilder } = require('discord.js');
+
+module.exports = {
+  data: new SlashCommandBuilder()
+    .setName('ping')
+    .setDescription('Replies with Pong!'),
+  async execute(interaction) {
+    await interaction.reply('Pong!');
+  }
+};</code></pre>
+    </figure>
+  </section>
+
+  <section id="setup">
+    <div class="split">
+      <div>
+        <h2>Set it up</h2>
+        <p>You need Node.js 22.12 or newer and a bot token from the <a href="https://discord.com/developers/applications">Discord developer portal</a>. The script installs dependencies, asks for the bot's name and token, and offers to start it.</p>
+        <p>Music and downloads also need <code>yt-dlp</code>, and voice needs FFmpeg. The Docker image includes both.</p>
+      </div>
+      <div>
+        <figure class="code" data-copy>
+          <figcaption>With the setup script</figcaption>
+<pre tabindex="0"><code>git clone https://github.com/Szmelc-INC/Universal-Discord-Bot
+cd Universal-Discord-Bot
+./setup.sh</code></pre>
+        </figure>
+        <figure class="code" data-copy>
+          <figcaption>With Docker, from the cloned folder with .env in place</figcaption>
+<pre tabindex="0"><code>./docker.sh</code></pre>
+        </figure>
+      </div>
+    </div>
+    <div class="warn">
+      <p><strong>Replace the admin IDs before the first start.</strong> <code>config.json</code> ships with the maintainers' own <code>admins</code> and <code>adminRoles</code>. Admins can run any command on your host through <code>/shell</code>, so put your own user ID there and clear the rest.</p>
+    </div>
+    <div class="split">
+      <figure class="code" data-copy>
+        <figcaption>.env, one token per bot</figcaption>
+<pre tabindex="0"><code>{
+  "MyBot": "YOUR_BOT_TOKEN"
+}</code></pre>
+      </figure>
+      <figure class="code" data-copy>
+        <figcaption>config.json, the parts to edit</figcaption>
+<pre tabindex="0"><code>"admins": ["YOUR_USER_ID"],
+"adminRoles": [],
+"bots": {
+  "MyBot": {
+    "modules_folder": "modules",
+    "enabled_modules": [],
+    "disabled_modules": []
+  }
+}</code></pre>
+      </figure>
+    </div>
+    <p>One installation can hold several bots. Pick which one to run by name, or leave the name out for a menu:</p>
+    <figure class="code" data-copy>
+<pre tabindex="0"><code>node main.js --bot MyBot</code></pre>
+    </figure>
+  </section>
+
+  <section id="commands">
+    <h2>Commands</h2>
+    <p>Each row names the file in <code>modules/</code> that provides it. The options of every command are in <a href="https://github.com/Szmelc-INC/Universal-Discord-Bot/blob/main/MODULES.md">MODULES.md</a>.</p>
+    <form class="filter" hidden role="search" onsubmit="return false">
+      <input type="search" aria-label="Filter commands" placeholder="Filter, e.g. music or webhook" autocomplete="off">
+      <label><input type="checkbox"> Hide admin-only</label>
+    </form>
+    <table class="cmds">
+      <thead><tr><th scope="col">Command</th><th scope="col">What it does</th><th scope="col">Module</th><th scope="col">Access</th></tr></thead>
+      <tbody>
+        <tr class="group"><th colspan="4" scope="rowgroup">Run the bot</th></tr>
+        <tr><td><code>/help</code></td><td>List commands, or explain one</td><td><code>help</code></td><td></td></tr>
+        <tr><td><code>/modules</code></td><td>List, enable, disable and reload modules</td><td><code>module-manager</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/settings</code></td><td>Read and change the configuration live</td><td><code>settings</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/presence</code></td><td>Set or clear the bot's activity</td><td><code>rich_presence</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/reload</code></td><td>Reload all slash commands</td><td><code>reload</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/shell</code></td><td>Any host command for admins; everyone else gets figlet, toilet, cowsay, fortune and uptime</td><td><code>shell</code></td><td></td></tr>
+        <tr><td><code>/ping</code></td><td>Check that the bot answers</td><td><code>ping</code></td><td></td></tr>
+      </tbody>
+      <tbody>
+        <tr class="group"><th colspan="4" scope="rowgroup">Manage the server</th></tr>
+        <tr><td><code>/rm</code></td><td>Delete messages by channel, user or time window, with an optional backup first</td><td><code>shredder</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/export</code></td><td>Export messages and media to a zip, delivered by DM</td><td><code>export</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/role</code></td><td>Add, remove and list a member's roles</td><td><code>role_manager</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/reaction</code></td><td>Status and reload of reaction roles, which are set in <code>config/reaction-roles.json</code></td><td><code>reaction</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/webhooks</code></td><td>Create, edit, inspect and delete webhooks</td><td><code>webhooks</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/info</code></td><td>Details about a user or the server</td><td><code>info</code></td><td></td></tr>
+      </tbody>
+      <tbody>
+        <tr class="group"><th colspan="4" scope="rowgroup">Messages</th></tr>
+        <tr><td><code>/dm</code></td><td>Send a direct message as the bot</td><td><code>dm</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/dms</code></td><td>Status of the log of direct messages the bot receives</td><td><code>dms</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/upload</code></td><td>Post a file from the host to a channel</td><td><code>file_upload</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/responses</code></td><td>Keyword auto-replies: list, reload, set the chance</td><td><code>responses</code></td><td><span class="tag">Admin</span></td></tr>
+        <tr><td><code>/anon</code></td><td>Post anonymously to channels you configured</td><td><code>anon</code></td><td></td></tr>
+        <tr><td><code>/ollama</code></td><td>Talk to a local model; it also answers mentions and replies</td><td><code>ollama</code></td><td></td></tr>
+      </tbody>
+      <tbody>
+        <tr class="group"><th colspan="4" scope="rowgroup">Music and video</th></tr>
+        <tr><td><code>/music</code></td><td>Play from YouTube in a voice channel, with queue, pause and skip</td><td><code>music</code></td><td></td></tr>
+        <tr><td><code>/yt search</code></td><td>Search YouTube</td><td><code>yt</code></td><td></td></tr>
+        <tr><td><code>/yt mp3</code>, <code>/yt mp4</code></td><td>Download audio or video</td><td><code>yt</code></td><td><span class="tag">Admin</span></td></tr>
+      </tbody>
+      <tbody>
+        <tr class="group"><th colspan="4" scope="rowgroup">Fun</th></tr>
+        <tr><td><code>/game</code></td><td>Tic-tac-toe for two, played with buttons</td><td><code>tictactoe</code></td><td></td></tr>
+        <tr><td><code>/rng</code></td><td>Coin, dice, random number or string</td><td><code>rng</code></td><td></td></tr>
+        <tr><td><code>/quote</code></td><td>Kapitan Bomba, Boner, jokes and text emoji</td><td><code>quote</code></td><td></td></tr>
+        <tr><td><code>/joke</code></td><td>A joke from a public API</td><td><code>joke</code></td><td></td></tr>
+        <tr><td><code>/image</code></td><td>Random memes, plus an NSFW source</td><td><code>image</code></td><td></td></tr>
+        <tr><td><code>/crypto</code></td><td>Prices from CoinGecko</td><td><code>crypto</code></td><td></td></tr>
+      </tbody>
+    </table>
+    <p class="empty note" hidden>No command matches. Clear the filter to see all of them.</p>
+  </section>
+
+  <section id="modules" class="split">
+    <div>
+      <h2>Add your own module</h2>
+      <p>Drop a file into <code>modules/</code> that exports <code>data</code> and <code>execute</code>, then reload. For background work such as reacting to messages, export <code>init(client)</code> as well.</p>
+      <p>Guard anything sensitive with <code>client.isAdmin()</code>, which checks the IDs and roles in <code>config.json</code>.</p>
+    </div>
+    <figure class="code">
+      <figcaption>In Discord</figcaption>
+<pre tabindex="0"><code>/modules list              <i>see what is loaded</i>
+/modules disable crypto    <i>switch one off</i>
+/modules enable crypto     <i>and on again</i>
+/modules reload            <i>pick up changed files</i></code></pre>
+    </figure>
+  </section>
+
+  <section id="branches">
+    <h2>Which branch do you need?</h2>
+    <dl class="facts">
+      <div><dt>main</dt><dd>A bot for your server: moderation, music, utilities and games as slash commands. Start here.</dd></div>
+      <div><dt><a href="legacy/">legacy</a></dt><dd>The original Python bot with prefix commands. Useful if you already run it or want to port a module.</dd></div>
+      <div><dt><a href="agent/">agent</a></dt><dd>A different program built on the same base: AI agents that work in sandboxes on your machine and report in your DMs.</dd></div>
+    </dl>
+  </section>
+</main>
+
+<footer><div class="wrap"><span>Not as good as other bots, but good enough.</span><span>MIT license, <a href="https://github.com/Szmelc-INC">Szmelc.INC</a></span></div></footer>
+</body>
+</html>
