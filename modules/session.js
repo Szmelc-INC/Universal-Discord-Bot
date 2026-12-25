@@ -95,7 +95,8 @@ function list(ctx, actor, page = 0, kind = 'list') {
 // Text of a message that may be made of plain content, embeds or components.
 function textOf(m) {
   const walk = c => [c.content, ...(c.components || []).map(walk)].filter(Boolean).join('\n');
-  const parts = [m.content, ...(m.embeds || []).map(e => [e.title, e.description].filter(Boolean).join('\n')), ...(m.components || []).map(c => walk(c.toJSON ? c.toJSON() : c))];
+  const preview = m.author && !m.author.bot ? '[preview of a link, not written by the author] ' : ''; // people cannot send embeds
+  const parts = [m.content, ...(m.embeds || []).map(e => [e.title, e.description].filter(Boolean).join('\n')).filter(Boolean).map(t => preview + t), ...(m.components || []).map(c => walk(c.toJSON ? c.toJSON() : c))];
   return parts.filter(Boolean).join('\n').trim();
 }
 
@@ -200,7 +201,9 @@ const actions = {
     const box = i.message.components[0].toJSON();
     box.components = [...box.components.filter(c => c.type !== 1), small(`▸ ${plain(b.label)}`)];
     await i.update({ flags: ui.V2, components: [box] });
-    await ctx.harness.submit({ actor, surface: await ctx.surface(i.channelId, actor), sessionId: id, prompt: b.reply, quoted: { text: `${s.cards[cid].title}\n${s.cards[cid].body || ''}`, from: bot(i, ctx) }, replyTo: i.message.id });
+    // On a guest's card the text is not the owner's, even if the owner presses the button.
+    const guest = actor.owner && ctx.harness.guestOf(s);
+    await ctx.harness.submit({ actor, from: guest ? { ...guest, via: 'button' } : undefined, surface: await ctx.surface(i.channelId, actor), sessionId: id, prompt: b.reply, quoted: { text: `${s.cards[cid].title}\n${s.cards[cid].body || ''}`, from: bot({ id: i.message.id, client: i.client }, ctx) }, replyTo: i.message.id });
   },
 };
 
@@ -211,7 +214,11 @@ function choose(i, ctx, s, set) {
   Object.assign(s.overrides, overrides);
 }
 
-const bot = (x, ctx) => ({ id: x.client?.user?.id || ctx.client?.user?.id, name: ctx.bot, group: 'this bot' });
+// x: a message of ours. In a guest's session its text is theirs or was made for them.
+function bot(x, ctx) {
+  const s = ctx.sessions.byMessage(x.id)?.session;
+  return { id: x.client?.user?.id || ctx.client?.user?.id, name: ctx.bot, group: s && ctx.harness.isGuest(s) ? 'this bot, answering a guest' : 'this bot' };
+}
 const expired = ctx => { throw new Refusal(ctx.L('This question has expired.', 'To pytanie już wygasło.')); };
 
 async function settle(i, ctx, pid, answer) {

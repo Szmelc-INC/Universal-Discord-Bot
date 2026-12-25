@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { CAPS, LIMITS, GROUPS, OWNER_RANK, isCap } = require('./caps');
 const { SNOWFLAKE } = require('./config');
+const { logLine } = require('./discord-util');
 const { writeJson, newId, ID_RE } = require('./store');
 
 const GROUP_NAME = /^[a-z][a-z0-9_-]{0,23}$/;
@@ -108,7 +109,12 @@ function parse(raw, env, warn = () => {}) {
   };
   each('group', Object.entries(raw.groups || {}), ([name, g]) => s.groups.set(name, makeGroup(name, isObj(g) ? g : fail('not a group'))));
   each('user', Object.entries(raw.users || {}), ([id, g]) => { checkUser(env, id); if (!hasGroup(s, g)) fail(`no group ${show(g)}`); if (g !== 'everyone') s.users.set(id, g); });
-  each('ban', raw.bans || [], b => s.bans.push(makeBan(env, strict(b))));
+  const place = b => {
+    if (!isObj(b) || (b.guildId ?? null) === null || isId(b.guildId)) return b;
+    warn(`not a server id: ${show(b.guildId)}: the ban counts everywhere`);
+    return { ...b, guildId: null };
+  };
+  each('ban', raw.bans || [], b => s.bans.push(makeBan(env, strict(place(b)))));
   each('rule', raw.rules || [], r => {
     const id = ID_RE.test(r?.id) && !s.rules.some(x => x.id === r.id) ? r.id : newId('r');
     s.rules.push(makeRule(s, env, { ...(r?.effect === 'deny' ? strict(r) : r), id }));
@@ -178,9 +184,10 @@ function decide(s, env, q, cap) {
 // ---- the service -------------------------------------------------------------
 
 class Access {
-  constructor({ file, auditFile, config, now = Date.now, log = (...a) => console.log(new Date().toISOString(), ...a) }) {
+  constructor({ file, auditFile, config, now = Date.now, log = (...a) => console.log(logLine(new Date().toISOString(), ...a)) }) {
     this.file = file;
     this.auditFile = auditFile;
+    this.inputFile = `${auditFile.replace(/\.jsonl$/, '')}.input.jsonl`;
     this.usageFile = `${file.replace(/\.json$/, '')}.usage.json`;
     this.config = config;
     this.now = now;
@@ -430,11 +437,13 @@ class Access {
 
   // ---- audit trail and overview
 
+  // What guests write has a file of its own: spam must not rotate the changes away.
   note(entry) {
+    const file = entry.what === 'input' ? this.inputFile : this.auditFile;
     try {
-      fs.mkdirSync(path.dirname(this.auditFile), { recursive: true, mode: 0o700 });
-      try { if (fs.statSync(this.auditFile).size > AUDIT_MAX) fs.renameSync(this.auditFile, `${this.auditFile}.1`); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-      fs.appendFileSync(this.auditFile, `${JSON.stringify({ ts: new Date(this.now()).toISOString(), ...entry })}\n`, { mode: 0o600 });
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      try { if (fs.statSync(file).size > AUDIT_MAX) fs.renameSync(file, `${file}.1`); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      fs.appendFileSync(file, `${JSON.stringify({ ts: new Date(this.now()).toISOString(), ...entry })}\n`, { mode: 0o600 });
     } catch (e) { this.log(`[access] audit: ${e.message}`); } // a full disk must not undo a ban
   }
 
@@ -442,9 +451,13 @@ class Access {
   recent(n = 50) {
     const read = f => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
     const want = Math.max(1, Math.floor(Number(n)) || 50);
-    let lines = read(this.auditFile);
-    if (lines.length < want) lines = read(`${this.auditFile}.1`).concat(lines);
-    return lines.slice(-want).flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } });
+    const last = file => {
+      let lines = read(file);
+      if (lines.length < want) lines = read(`${file}.1`).concat(lines);
+      return lines.slice(-want).flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } });
+    };
+    const at = e => Date.parse(e?.ts) || 0;
+    return [...last(this.auditFile), ...last(this.inputFile)].sort((a, b) => at(a) - at(b)).slice(-want);
   }
 
   snapshot() {

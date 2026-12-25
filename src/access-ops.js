@@ -45,6 +45,15 @@ function botsOf(access, bot) {
   return access.bots.has(bot) ? [bot] : fail(`unknown bot "${bot}" (have: ${[...access.bots].join(', ')})`);
 }
 
+// What a person can really use: nothing works without "chat" (Bot.may).
+// judge: cap => decision. needs: the capability that is missing instead.
+function effective(judge, cap) {
+  const d = judge(cap);
+  if (!d.allow || d.why === 'owner' || cap === 'chat') return d;
+  const chat = judge('chat');
+  return chat.allow ? d : { ...chat, needs: 'chat' };
+}
+
 const ACTIONS = {
   show: access => access.snapshot(),
 
@@ -53,7 +62,7 @@ const ACTIONS = {
     const place = parsePlace(access, args);
     return {
       id, group: access.groupOf(id), ban: access.isBanned(id, place.guildId), place, limits: access.limits(id), usage: access.usage(id),
-      bots: botsOf(access, args.bot).map(bot => ({ bot, caps: Object.keys(CAPS).map(cap => { const { allow, why, rule } = access.decide({ userId: id, bot, ...place }, cap); return { cap, allow, why, rule }; }) })),
+      bots: botsOf(access, args.bot).map(bot => ({ bot, caps: Object.keys(CAPS).map(cap => { const { allow, why, rule, needs } = effective(c => access.decide({ userId: id, bot, ...place }, c), cap); return { cap, allow, why, rule, needs }; }) })),
     };
   },
 
@@ -61,7 +70,7 @@ const ACTIONS = {
     const id = parseUser(args.id);
     if (!isCap(args.cap)) fail(`unknown capability "${args.cap ?? ''}" (have: ${Object.keys(CAPS).join(', ')})`);
     const place = parsePlace(access, args);
-    return botsOf(access, args.bot).map(bot => ({ id, cap: args.cap, bot, place, ...access.decide({ userId: id, bot, ...place }, args.cap) }));
+    return botsOf(access, args.bot).map(bot => ({ id, cap: args.cap, bot, place, ...effective(c => access.decide({ userId: id, bot, ...place }, c), args.cap) }));
   },
 
   allow: (access, args, by) => rule(access, 'allow', args.who, args, by),
@@ -137,4 +146,4 @@ function accessOps(access, args = {}, by = 'cli') {
   return ACTIONS[action](access, args, by);
 }
 
-module.exports = { accessOps, parseUntil, parseUser, parseWho };
+module.exports = { accessOps, effective, parseUntil, parseUser, parseWho };

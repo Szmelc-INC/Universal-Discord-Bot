@@ -16,7 +16,7 @@ const { CAPS, GROUPS } = require('./caps');
 const { Limiter } = require('./limiter');
 const { Inbox } = require('./inbox');
 const { ModuleLoader } = require('./loader');
-const { splitText, serializeMessage, sinceToSnowflake } = require('./discord-util');
+const { splitText, serializeMessage, sinceToSnowflake, logLine } = require('./discord-util');
 const { SNOWFLAKE } = require('./config');
 const { lang } = require('./ui');
 
@@ -68,7 +68,7 @@ class Bot {
     this.config = config;
     this.cfg = cfg;
     this.name = cfg.name;
-    this.log = (...a) => console.log(new Date().toISOString(), `[${cfg.name}]`, ...a);
+    this.log = (...a) => console.log(logLine(new Date().toISOString(), `[${cfg.name}]`, ...a));
     const log = this.log;
     this.policy = createPolicy(config);
     this.inbox = shared.inbox || new Inbox(paths.inboxFile(), { backlog: config.inbox.backlog });
@@ -164,6 +164,7 @@ class Bot {
     if (!entry.mentionsBot && entry.replyTo && this.lastSentIds?.has(entry.replyTo)) entry.mentionsBot = true;
     this.inbox.append({ ...entry, bot: this.name });
     if (this.inbox.lastTaken === entry.id) { await m.react('📨').catch(() => {}); return; }
+    if (this.aside(m)) return;
     await this.loader.dispatch('messageCreate', m);
   }
 
@@ -175,11 +176,19 @@ class Bot {
     const ref = m.reference?.type === 1 ? null : m.reference?.messageId;
     const session = ref && this.sessions?.byMessage(ref)?.session;
     if (m.guildId && !m.mentions?.users?.has(this.client.user.id) && session?.bot !== this.name) return;
+    if (this.aside(m)) return;
     if (!this.limiters.input.allow(m.author.id) || !await this.located(m)) return;
     const actor = this.actor(m);
     if (!actor.can('chat')) return;
     this.noteInput(actor, m.content);
     await this.loader.dispatchGuest('messageCreate', m);
+  }
+
+  // A reply to another person, without mentioning us: they talk to each other,
+  // even when that person's message had started a session.
+  aside(m) {
+    const to = m.mentions?.repliedUser?.id;
+    return !!m.guildId && !!to && to !== m.author.id && to !== this.client.user.id && !m.mentions.users.has(this.client.user.id);
   }
 
   noteInput({ id, name, group, bot, via, place }, text) {
@@ -254,8 +263,13 @@ class Bot {
     const actor = this.actor(i);
     if (!actor.can('chat')) return false;
     this.noteInput(actor, what);
-    if (this.may(i, cap)) return true;
     const L = this.L();
+    // Menus and buttons work in read-only channels too, but our answer would be public there.
+    if (i.guildId && i.memberPermissions?.has(i.channel?.isThread?.() ? 'SendMessagesInThreads' : 'SendMessages') === false) {
+      await this.refuse(i, L('You cannot write in this channel, so I do not answer you here.', 'Nie możesz pisać na tym kanale, więc nie odpowiadam Ci tutaj.'));
+      return false;
+    }
+    if (this.may(i, cap)) return true;
     await this.refuse(i, cap ? `${L('You cannot do this here. Missing', 'Nie możesz tego tu zrobić. Brakuje')}: ${L(CAPS[cap].en, CAPS[cap].pl)}` : L('Only the owner can do this.', 'To może tylko właściciel.'));
     return false;
   }
@@ -307,10 +321,12 @@ class Bot {
     return { changed: true, count: body.length, guilds: synced };
   }
 
-  // Could anybody but the owner use it by default? If not, members do not see it.
+  // Could anybody but the owner use it, by default or by a rule? If not, members do not see it.
   guestCommand(name) {
-    const cap = this.loader.commandNeeds(name);
-    return !!cap && Object.values(GROUPS).some(g => g.caps[this.name]?.includes(cap));
+    const need = this.loader.commandNeeds(name);
+    if (!need || CAPS[need].locked) return false;
+    const rules = this.access?.snapshot().rules.filter(r => r.effect === 'allow' && (r.bot === '*' || r.bot === this.name)) || [];
+    return ['chat', need].every(cap => Object.values(GROUPS).some(g => g.caps[this.name]?.includes(cap)) || rules.some(r => r.cap === cap || (r.cap === '*' && !CAPS[cap].sensitive)));
   }
 
   // ---- outbound (all paths go through resolveTarget + policy) -------------

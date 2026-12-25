@@ -19,10 +19,11 @@ const { createHostPaths } = require('./hostpath');
 const { childEnv } = require('./agent');
 const { Access } = require('./access');
 const { accessOps } = require('./access-ops');
+const { logLine } = require('./discord-util');
 
 const EXIT_RESTART = 75; // systemd unit: RestartForceExitStatus=75
 const UNDER_SYSTEMD = () => process.env.AGENTBOT_SYSTEMD === '1'; // set by systemd/agentbot.service
-const log = (...a) => console.log(new Date().toISOString(), ...a);
+const log = (...a) => console.log(logLine(new Date().toISOString(), ...a));
 
 class App {
   // tokens: bot name -> token. agent, access, sandboxes: replace the real ones in tests.
@@ -52,7 +53,11 @@ class App {
     // Panic, bans and withdrawn rights take effect at once, whoever changed them:
     // the /access panel, the control socket or (within a minute) the file itself.
     this.enforce = () => this.harness.enforce().catch(e => log(`[harness] enforce: ${e.message}`));
-    this.access.onChange = this.enforce;
+    this.access.onChange = () => {
+      // Who was given something by a rule should also see the commands for it.
+      for (const b of this.bots?.values() || []) if (b.client?.isReady?.()) b.syncCommands().catch(e => log(`[app] command sync: ${e.message}`));
+      return this.enforce();
+    };
     this.harness.label = name => config.bots.find(b => b.name === name)?.label;
     this.harness.surfaceFor = (name, channelId) => this.bot(this.bots.has(name) ? name : undefined).surface(channelId);
     this.bots = new Map();
@@ -74,6 +79,13 @@ class App {
 
   // The control socket is 0600: whoever talks to it is the owner.
   cli(bot) { return this.access.actor({ userId: this.config.ownerId, name: 'owner', bot, guildId: null, via: 'cli' }); }
+
+  // Server and parent of a channel somebody asks about: rules reach threads through them.
+  _channel(where) {
+    const id = /^channel:(\d+)$/.exec(where || '')?.[1];
+    const c = id && [...this.bots.values()].map(b => b.client?.channels?.cache?.get(id)).find(Boolean);
+    return c ? { guild: c.guildId, ...(c.isThread?.() && { parent: c.parentId }) } : {};
+  }
 
   bot(name) {
     if (!name) return this.bots.values().next().value;
@@ -180,7 +192,7 @@ class App {
       case 'settings': return settings.all(args.bot || this.bot().name).map(x => ({ ...x, help: SCHEMA[x.key].en }));
       case 'settings-set': return { key: args.key, value: settings.set(args.key, args.value, args.bot || 'global') };
       case 'settings-reset': settings.reset(args.key, args.bot || 'global'); return { key: args.key, value: settings.get(args.key, { bot: args.bot }) };
-      case 'access': return accessOps(this.access, args, 'cli');
+      case 'access': return accessOps(this.access, { ...this._channel(args.where), ...args }, 'cli');
       case 'sbx-ls': return Promise.all(sandboxes.list().map(async b => ({ ...b, netMode: sandboxes.netMode(b.id), size: await sandboxes.size(b.id), path: sandboxes.work(b.id), jobs: await sandboxes.jobs(b.id) })));
       case 'sbx-new': return sandboxes.create({ name: args.name || '', host: args.path ? { path: this.hostPaths.resolve(args.path), ro: !!args.ro } : null });
       case 'sbx-exec': return sandboxes.exec(args.id, { command: args.command, timeoutSec: args.timeout, signal: meta.signal });

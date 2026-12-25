@@ -48,4 +48,11 @@ function sinceToSnowflake(since, now = Date.now()) {
   return ((BigInt(Math.floor(ms)) - DISCORD_EPOCH) << 22n).toString();
 }
 
-module.exports = { splitText, serializeMessage, sinceToSnowflake, MAX_CONTENT };
+// Text of others for a terminal or a log: control and direction-changing
+// characters become \uXXXX (which is also valid inside JSON).
+const printable = v => String(v).replace(/\r\n/g, '\n')
+  .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+// The same for one log entry: nobody can start a line that looks like another.
+const logLine = (...a) => printable(a.join(' ')).replace(/\n/g, '\n    | ');
+
+module.exports = { printable, logLine, splitText, serializeMessage, sinceToSnowflake, MAX_CONTENT };

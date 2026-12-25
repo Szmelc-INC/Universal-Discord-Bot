@@ -74,8 +74,10 @@ async function menu(i, ctx, name) {
     const block = codeBlock(quoted.text);
     if (!block) throw new Refusal(L('There is no code block (```) in this message.', 'W tej wiadomości nie ma bloku kodu (```).'));
     if (!block.lang) throw new Refusal(`${L('I cannot run this language. I know', 'Nie umiem uruchomić tego języka. Znam')}: ${Object.keys(FENCES).join(', ')}`);
+    // Forwarded code and link previews are not written by who posted them.
+    const typed = codeBlock(m.content || '')?.src === block.src;
     // The loaded instance: its buttons look up the run in its own memory.
-    return ctx.app.bot(ctx.bot).loader.get('sandbox').mod.runCode(i, ctx, { id: '-', lang: block.lang, src: block.src, foreign: !ctx.policy.isOwner(m.author?.id) });
+    return ctx.app.bot(ctx.bot).loader.get('sandbox').mod.runCode(i, ctx, { id: '-', lang: block.lang, src: block.src, foreign: !typed || !ctx.policy.isOwner(m.author?.id), from: typed || m.author?.bot ? quoted.from : null });
   }
   const { pl, prompt, model } = MENU[name];
   const url = /^https:\/\/discord\.com\/[\w/@-]+$/.test(m.url || '') ? ` · ${m.url}` : '';
