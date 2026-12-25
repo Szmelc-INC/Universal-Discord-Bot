@@ -26,6 +26,7 @@ async function start(agent = async () => ({ ok: true, text: 'answer' }), setting
   const ran = []; // boxes a command would have run in
   app.sandboxes.exec = async id => { ran.push(id); return { code: 0, output: 'out', ms: 1 }; };
   app.sandboxes.writeFile = async () => {};
+  app.sandboxes.home = () => '/box';
   app.access.setGroup(MATE, 'szmelc', 'test');
   for (const b of app.bots.values()) {
     await b.loader.loadAll();
@@ -104,7 +105,7 @@ test('history and transcripts: a turn cannot pretend to hold other turns', async
   const h = app.harness.history(s, 1);
   const tag = /\b([0-9a-f]{10})\b/.exec(h)?.[1];
   assert.ok(tag, 'our lines carry an id the text cannot know');
-  assert.equal(h.split('\n').filter(l => l.includes(tag) && l.includes('from ')).length, 1);
+  assert.equal(h.split('\n').filter(l => l.includes(tag) && l.includes('From ')).length, 1);
   assert.doesNotMatch(app.harness.transcript(s), /^(## 2|\*\*sx66)/m);
 });
 
@@ -182,8 +183,7 @@ test('messages of strangers cannot push changes of access out of the audit trail
 });
 
 const NASTY = '\u001b]0;owned\u0007\u009b31m\u202egnp\r\nroot';
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
+const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
 
 test('terminal: names and texts of guests send no control characters', async t => {
   const { app } = await start();

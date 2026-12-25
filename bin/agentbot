@@ -10,6 +10,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '..');
 const paths = require(path.join(ROOT, 'src', 'paths'));
 const ipc = require(path.join(ROOT, 'src', 'ipc'));
+const { printable } = require(path.join(ROOT, 'src', 'discord-util'));
 
 const USAGE = `agentbot: control the agent Discord bots over their local socket
 
@@ -62,7 +63,7 @@ Bot lifecycle / development
 Targets: channel id, #name, <guildId>/<name>, dm (owner), dm:<userId>.
 Global: --bot NAME (default: the first one), --json (raw JSON output), --socket PATH. Socket: ${paths.socketPath()}`;
 
-function die(msg, code = 1) { process.stderr.write(`agentbot: ${msg}\n`); process.exit(code); }
+function die(msg, code = 1) { process.stderr.write(`agentbot: ${printable(msg)}\n`); process.exit(code); }
 
 let JSON_OUT = false;
 let SOCKET = paths.socketPath();
@@ -76,12 +77,11 @@ function fmtMsg(m) {
   const where = m.kind === 'dm' ? 'DM' : `#${m.channelName || m.channelId}`;
   const att = (m.attachments || []).map(a => ` [file ${a.name} ${a.url}]`).join('');
   const kind = m.kind === 'reaction' ? ' reacted' : m.kind === 'command' ? ' ran' : '';
-  return `[${t}] ${where} ${m.author?.name || m.author?.id}${kind}: ${m.content}${att}  (id=${m.id}${m.replyTo ? ` reply-to=${m.replyTo}` : ''})`;
+  return `[${t}] ${where} ${m.author?.name || m.author?.id}${kind}: ${String(m.content).replace(/\n/g, '\n    ')}${att}  (id=${m.id}${m.replyTo ? ` reply-to=${m.replyTo}` : ''})`;
 }
 
 function out(result, fmt) {
-  if (JSON_OUT || !fmt) console.log(JSON.stringify(result, null, 2));
-  else console.log(fmt(result));
+  console.log(printable(JSON_OUT || !fmt ? JSON.stringify(result, null, 2) : fmt(result)));
 }
 
 async function readStdin() {
@@ -118,7 +118,11 @@ const fmtRule = r => [`${r.id}  ${r.effect.padEnd(5)} ${r.cap.padEnd(14)} ${r.wh
 const fmtBan = b => [b.user, b.guildId ? `on guild:${b.guildId}` : 'everywhere', b.until ? `until ${day(b.until)}` : 'for good', b.reason && `"${b.reason}"`].filter(Boolean).join('  ');
 const fmtLimits = l => Object.entries(l).map(([k, v]) => `${k}=${v}`).join(' ');
 const fmtGroup = g => `${g.name.padEnd(24)} rank ${String(g.rank).padStart(2)}  ${g.name === 'everyone' ? 'whoever is in no other group' : `${g.members.length} member(s)${g.members.length ? `: ${g.members.join(' ')}` : ''}`}${g.copy ? `  (like ${g.copy})` : ''}`;
-const fmtWhy = d => `${d.why}${d.rule ? ` (${d.rule.id})` : ''}`;
+const WHY = {
+  none: 'no rule or default grants it', locked: 'owner only', panic: 'panic is on', switch: 'switched off for everybody', user: 'rule for this user', group: 'rule of the group',
+  everyone: 'open to everyone', default: 'default of the group',
+};
+const fmtWhy = d => `${d.needs ? `needs ${d.needs}, which is not allowed: ` : ''}${d.why}${WHY[d.why] ? `, ${WHY[d.why]}` : ''}${d.rule ? ` (${fmtRule(d.rule).replace(/ {2,}/g, ' ')})` : ''}`;
 const fmtList = (l, fmt, none) => l.map(fmt).join('\n') || none;
 const ACCESS_FMT = {
   show: s => [
@@ -147,7 +151,7 @@ const ACCESS_FMT = {
   bans: l => fmtList(l, fmtBan, '(no bans)'),
   limit: r => `${r.target}  ${r.key ? `${r.key} = ${r.limits[r.key]}` : fmtLimits(r.limits)}`,
   panic: r => `panic ${r.panic ? 'ON: nobody but the owner is served' : 'off'}`,
-  log: l => fmtList(l, ({ ts, what, by, ...rest }) => `[${ts.replace('T', ' ').slice(0, 19)}] ${what}${by ? ` by ${by}` : ''}  ${Object.entries(rest).filter(([, v]) => v !== null && v !== '').map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`).join(' ')}`, '(empty)'),
+  log: l => fmtList(l, ({ ts, what, by, ...rest }) => `[${ts.replace('T', ' ').slice(0, 19)}] ${what}${by ? ` by ${by}` : ''}  ${Object.entries(rest).filter(([, v]) => v !== null && v !== '').map(([k, v]) => `${k}=${typeof v === 'string' && !/\s/.test(v) ? v : JSON.stringify(v)}`).join(' ')}`, '(empty)'),
 };
 // action -> positional words to arguments
 const ACCESS_ARGS = {
@@ -240,7 +244,7 @@ const commands = {
       case 'run': {
         need();
         const r = await call('sbx-exec', { id, command: rest.join(' '), timeout: v.timeout }, LONG);
-        if (JSON_OUT) out(r); else process.stdout.write(r.output);
+        if (JSON_OUT) out(r); else process.stdout.write(id.startsWith('g') ? printable(r.output) : r.output); // a guest's box
         if (r.timedOut) process.stderr.write('agentbot: timed out\n');
         process.exitCode = r.code || 0;
         return;
@@ -323,7 +327,7 @@ const commands = {
     const { values: v } = opts(argv, { n: { type: 'string', short: 'n' }, follow: { type: 'boolean', short: 'f' } });
     const file = paths.inboxFile();
     const n = Number(v.n || 20);
-    const show = line => { try { const m = JSON.parse(line); console.log(fmtLine(m)); } catch {} };
+    const show = line => { try { const m = JSON.parse(line); console.log(printable(fmtLine(m))); } catch {} };
     const fmtLine = m => (JSON_OUT ? JSON.stringify(m) : fmtMsg(m));
     let size = 0;
     if (fs.existsSync(file)) {

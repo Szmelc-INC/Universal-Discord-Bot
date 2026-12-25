@@ -6,6 +6,7 @@ const path = require('node:path');
 const ui = require('../src/ui');
 const { tilde } = require('../src/hostpath');
 const { Refusal, publicMessage } = require('../src/policy');
+const { author } = require('../src/provenance');
 
 const { text, small, sep, row, button, option, select, card, show, desc, code, plain, clip, fence, ago, bytes } = ui;
 const PAGE = 6;
@@ -16,7 +17,7 @@ const LANGS = {
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 const MAX_UPLOAD = 10 << 20;
 
-const runs = new Map(); // key -> { by, guest, id, lang, src, output, ctl }
+const runs = new Map(); // key -> { by, guest, id, lang, src, from, output, ctl }; from: whose code, null = unknown
 const navs = new Map(); // key -> { by, guest, id, dir, entries }
 let seq = 0;
 function remember(map, actor, value) {
@@ -65,14 +66,15 @@ function resultCard(ctx, actor, key, r, state) {
 const inline = (cmd, ext, src) => { const f = `/tmp/main.${ext}`; return `echo ${Buffer.from(src).toString('base64')} | base64 -d > ${f} && ${cmd(f)}`; };
 
 // foreign: not written by the owner. Then even their own click runs it in a guest box.
-async function runCode(i, ctx, { id, lang, src, foreign = false }) {
+async function runCode(i, ctx, { id, lang, src, foreign = false, from }) {
   const { harness, sandboxes } = ctx;
   const actor = ctx.actor(i);
+  if (from === undefined) from = author(actor);
   if (!Object.hasOwn(LANGS, lang)) throw new Error('unknown language');
   if (!actor.owner && src.length > actor.limits.promptChars) throw new Refusal(`${ctx.L('Too long. Your limit', 'Za długie. Twój limit')}: ${actor.limits.promptChars}`);
   harness.room(actor, true);
   const box = id !== '-' ? own(i, ctx, id) : actor.owner && !foreign ? sandboxes.scratch() : await harness.guestBox(actor, 'scratch', { reuse: true });
-  const r = { id: box.id, lang, src, ctl: new AbortController() };
+  const r = { id: box.id, lang, src, from, ctl: new AbortController() };
   const key = remember(runs, actor, r);
   const kept = runs.get(key);
   await i.reply(resultCard(ctx, actor, key, r, true));
@@ -178,7 +180,7 @@ const actions = {
   async new(i, ctx) { await show(i, await panel(i, ctx, (await create(ctx, ctx.actor(i))).id)); },
   async runm(i, ctx, id) { if (id !== '-') own(i, ctx, id); await i.showModal(codeModal(ctx, id)); },
   async run(i, ctx, id) { await runCode(i, ctx, { id, lang: i.fields.getStringSelectValues('lang')[0], src: i.fields.getTextInputValue('src') }); },
-  async again(i, ctx, key) { const { id, lang, src } = recall(i, ctx, runs, key); await runCode(i, ctx, { id, lang, src }); },
+  async again(i, ctx, key) { const { id, lang, src, from } = recall(i, ctx, runs, key); await runCode(i, ctx, { id, lang, src, from }); },
   async edit(i, ctx, key) { const r = recall(i, ctx, runs, key); await i.showModal(codeModal(ctx, r.id, r)); },
   async kill(i, ctx, key) { recall(i, ctx, runs, key).ctl.abort(); await i.deferUpdate(); },
   async sess(i, ctx, id) {
@@ -192,7 +194,7 @@ const actions = {
   },
   async askgo(i, ctx, key) {
     const r = recall(i, ctx, runs, key);
-    await startSession(i, ctx, r.id, i.fields.getTextInputValue('prompt'), `I ran this ${r.lang} code:\n${fence(r.src, r.lang)}\nexit code ${r.res?.code}, output:\n${fence(clip(r.res?.output || '', 1500))}`);
+    await startSession(i, ctx, r.id, i.fields.getTextInputValue('prompt'), `This ${r.lang} code was run:\n${fence(r.src, r.lang)}\nexit code ${r.res?.code}, output:\n${fence(clip(r.res?.output || '', 1500))}`, r.from);
   },
   async files(i, ctx, id) { await show(i, await browse(i, ctx, id, '.')); },
   async up(i, ctx, key) { const n = recall(i, ctx, navs, key); await show(i, await browse(i, ctx, n.id, path.dirname(n.dir))); },
@@ -244,13 +246,13 @@ function create(ctx, actor) {
   return ctx.harness.guestBox(actor, '');
 }
 
-async function startSession(i, ctx, id, prompt, quoted) {
+async function startSession(i, ctx, id, prompt, quoted, from) {
   const actor = ctx.actor(i);
   ctx.harness.vet(actor, { sandboxId: id, prompt });
   ctx.harness.room(actor);
   await i.reply(card([small(`${ctx.L('New session', 'Nowa sesja')} · sandbox ${code(id)}`), text(clip(actor.owner ? prompt : plain(prompt), 3500))], { color: ctx.settings.get('mutedColor', { bot: ctx.bot }) }));
   const msg = await i.fetchReply();
-  await ctx.harness.submit({ actor, surface: await ctx.surface(i.channelId, actor), prompt, quoted: quoted && { text: quoted, from: actor }, sandboxId: id, replyTo: msg.id });
+  await ctx.harness.submit({ actor, surface: await ctx.surface(i.channelId, actor), prompt, quoted: quoted && { text: quoted, from }, sandboxId: id, replyTo: msg.id });
 }
 
 const all = (cap, ...names) => Object.fromEntries(names.map(n => [n, cap]));

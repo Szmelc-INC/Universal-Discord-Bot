@@ -37,7 +37,7 @@ async function readable(i, ctx) {
 const when = m => m.createdAt?.toISOString?.() ?? m.timestamp;
 
 // Everything readable in a message, forwarded ones included.
-const body = m => [textOf(m), ...[...(m.messageSnapshots?.values?.() ?? [])].map(textOf)].filter(Boolean).join('\n');
+const body = m => [textOf(m), ...[...(m.messageSnapshots?.values?.() ?? [])].map(textOf).filter(Boolean).map(t => `[forwarded, author unknown]\n${t}`)].filter(Boolean).join('\n');
 
 const quote = (m, ctx) => ({ text: body(m), from: writer(m, ctx), at: when(m) });
 

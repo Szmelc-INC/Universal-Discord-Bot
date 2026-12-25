@@ -5,7 +5,7 @@
 // a = everywhere, s = this server (or DMs, when opened there), c = this channel.
 const ui = require('../src/ui');
 const { CAPS, LIMITS } = require('../src/caps');
-const { parseUntil } = require('../src/access-ops');
+const { parseUntil, effective } = require('../src/access-ops');
 
 const { text, small, sep, row, button, option, select, userSelect, card, show, desc, code, clip, plain, ago } = ui;
 const MENU = 'Szmelc: uprawnienia';
@@ -40,7 +40,7 @@ function placeName(i, ctx, where) {
 }
 
 const until = (ctx, x) => (x.until ? `, ${ctx.L('ends', 'koniec')} ${ago(x.until)}` : '');
-const whyText = (i, ctx, d) => ctx.L(...WHY[d.why]) + (d.rule ? ` (${placeName(i, ctx, d.rule.where)}${until(ctx, d.rule)})` : '');
+const whyText = (i, ctx, d) => (d.needs ? `${ctx.L('needs', 'wymaga')} ${code(d.needs)}: ` : '') + ctx.L(...WHY[d.why]) + (d.rule ? ` (${placeName(i, ctx, d.rule.where)}${until(ctx, d.rule)})` : '');
 const whoText = (ctx, who) => (who === '*' ? ctx.L('everybody', 'wszyscy') : who.startsWith('user:') ? `<@${who.slice(5)}>` : `${ctx.L('group', 'grupa')} ${code(who.slice(6))}`);
 const ruleText = (i, ctx, r) => `${r.effect === 'allow' ? '✓' : '✗'} ${code(r.cap)} · ${whoText(ctx, r.who)} · ${placeName(i, ctx, r.where)}${r.bot === '*' ? '' : ` · ${code(r.bot)}`}${until(ctx, r)}${r.note ? ` · ${plain(clip(r.note, 60))}` : ''}`;
 const banText = (i, ctx, b) => `<@${b.user}> · ${placeName(i, ctx, b.guildId ? `guild:${b.guildId}` : '*')}${until(ctx, b)}${b.reason ? ` · ${plain(clip(b.reason, 60))}` : ''}`;
@@ -64,7 +64,7 @@ const pages = (ctx, id, page, count) => (count > 1 ? [
 const clampPage = (page, count) => Math.min(Math.max(0, Number(page) || 0), Math.max(0, count - 1));
 const capSelect = (ctx, t, bot) => select(`access:cap:${t}:${bot}`, ctx.L('Change a capability…', 'Zmień uprawnienie…'), [...OPEN, '*'].map(c => option(c === '*' ? ctx.L('everything', 'wszystko') : c, c, capName(ctx, c))));
 const limitSelect = (ctx, t, bot, limits) => select(`access:lim:${t}:${bot}`, ctx.L('Change a limit…', 'Zmień limit…'), Object.keys(LIMITS).map(k => option(`${k} = ${limits[k]}`, k, ctx.L(LIMITS[k].en, LIMITS[k].pl))));
-const capLines = (i, ctx, judge) => OPEN.map(c => { const d = judge(c); return `${d.allow ? '✓' : '✗'} ${code(c)} · ${whyText(i, ctx, d)}`; }).join('\n');
+const capLines = (i, ctx, judge) => OPEN.map(c => { const d = effective(judge, c); return `${d.allow ? '✓' : '✗'} ${code(c)} · ${whyText(i, ctx, d)}`; }).join('\n');
 const limitLine = (limits, own = {}, used = {}) => Object.keys(LIMITS).map(k => `${k} ${k in used ? `${used[k]}/` : ''}${limits[k]}${Object.hasOwn(own, k) ? '*' : ''}`).join(' · ');
 
 // ---- views ---------------------------------------------------------------------
@@ -149,7 +149,7 @@ function capability(i, ctx, t, bot, cap) {
   if (cap !== '*' && !OPEN.includes(cap)) throw new Error(`unknown capability "${cap}"`);
   const who = targetOf(t);
   const q = { bot, ...here(i) };
-  const d = cap === '*' ? null : t[0] === 'u' ? access.decide({ ...q, userId: t.slice(1) }, cap) : access.decideGroup(t.slice(1), q, cap);
+  const d = cap === '*' ? null : effective(c => (t[0] === 'u' ? access.decide({ ...q, userId: t.slice(1) }, c) : access.decideGroup(t.slice(1), q, c)), cap);
   const rules = access.snapshot().rules.filter(r => r.who === who && r.cap === cap);
   const place = scope => {
     const where = whereOf(i, scope);

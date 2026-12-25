@@ -3,7 +3,7 @@
 // answer continues it like any session.
 const { desc } = require('../src/ui');
 const { overridesFrom } = require('../src/app');
-const { suggestModels } = require('./_lib/pickers');
+const { suggestModels, choosable } = require('./_lib/pickers');
 const { start } = require('./_lib/task');
 
 module.exports = {
@@ -26,5 +26,5 @@ module.exports = {
       files: f ? [{ name: f.name, url: f.url, size: f.size }] : [], overrides: overridesFrom({ model: i.options.getString('model') }),
     });
   },
-  async autocomplete(i, ctx) { await i.respond(suggestModels(ctx, i.options.getFocused(), ctx.actor(i))); },
+  async autocomplete(i, ctx) { await i.respond(suggestModels(ctx, i.options.getFocused(), choosable(ctx, ctx.actor(i)))); },
 };
