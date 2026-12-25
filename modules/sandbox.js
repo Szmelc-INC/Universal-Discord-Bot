@@ -125,7 +125,8 @@ async function panel(i, ctx, id) {
   ], { color: colorOf(ctx) });
 }
 
-const visible = (ctx, actor) => ctx.sandboxes.list(actor.owner ? {} : { owner: actor.id });
+// The owner sees everything, their own first.
+const visible = (ctx, actor) => (actor.owner ? ctx.sandboxes.list().sort((a, b) => !!a.owner - !!b.owner) : ctx.sandboxes.list({ owner: actor.id }));
 
 function list(ctx, actor, page = 0) {
   const { L } = ctx;

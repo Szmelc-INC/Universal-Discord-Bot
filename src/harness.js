@@ -246,7 +246,7 @@ class Harness {
     if (typeof quoted === 'string') quoted = { text: quoted };
     const turn = {
       n: s.turns.length + 1, user: prompt, from: from || author(actor), status: 'queued', at: new Date().toISOString(), answer: '', error: null, ms: 0, tools: 0, usage: null, mode: 'new', model: null,
-      ...(quoted?.text && { quoted: { ...quoted, text: clip(quoted.text, actor.owner ? 3000 : Math.min(3000, actor.limits.promptChars)) } }), ...(turnRef && turnRef < s.turns.length && { turnRef }), ...(notes.length && { files: notes }),
+      ...(quoted?.text && { quoted: { at: quoted.at, from: quoted.from && { id: quoted.from.id, name: quoted.from.name, display: quoted.from.display, group: quoted.from.group }, text: clip(quoted.text, actor.owner ? 3000 : Math.min(3000, actor.limits.promptChars)) } }), ...(turnRef && turnRef < s.turns.length && { turnRef }), ...(notes.length && { files: notes }),
     };
     s.turns.push(turn);
     s.status = 'queued';
