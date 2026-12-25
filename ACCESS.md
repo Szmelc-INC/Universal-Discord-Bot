@@ -48,7 +48,7 @@ The file is re-read when it changes on disk; a broken edit is reported and the l
    `*`, then the exact capability over `*`, then deny over allow.
 6. An allow rule for `group:everyone` (what everyone may do, teams may too), then the defaults of the own group, then no.
 
-`*` as capability never covers `sensitive` ones. A custom group without its own defaults starts from what `copy` names.
+`*` as capability never *allows* `sensitive` ones; it does deny them. A custom group without its own defaults starts from what `copy` names.
 
 ## 2. Actor: who, where, how
 

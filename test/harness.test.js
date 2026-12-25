@@ -217,7 +217,7 @@ test('every panel is a valid Components V2 payload, in both languages', async ()
     }
   }
   // Discord's limits for command definitions
-  for (const c of bot.loader.commandsJSON()) { assert.ok(c.name.length <= 32 && c.description.length <= 100 && (c.options || []).length <= 25); }
+  for (const c of bot.loader.commandsJSON()) { assert.ok(c.name.length <= 32 && (c.type > 1 ? c.description === undefined : c.description.length <= 100) && (c.options || []).length <= 25); }
 });
 
 test('settings: layers, validation, scopes', () => {

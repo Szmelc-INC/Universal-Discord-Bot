@@ -17,6 +17,7 @@ const { createBudget } = require('./budget');
 const { Models, claudeModels, wrapiSites } = require('./models');
 const { createHostPaths } = require('./hostpath');
 const { childEnv } = require('./agent');
+const { accessOps } = require('./access-ops');
 
 const EXIT_RESTART = 75; // systemd unit: RestartForceExitStatus=75
 const UNDER_SYSTEMD = () => process.env.AGENTBOT_SYSTEMD === '1'; // set by systemd/agentbot.service
@@ -176,6 +177,7 @@ class App {
       case 'settings': return settings.all(args.bot || this.bot().name).map(x => ({ ...x, help: SCHEMA[x.key].en }));
       case 'settings-set': return { key: args.key, value: settings.set(args.key, args.value, args.bot || 'global') };
       case 'settings-reset': settings.reset(args.key, args.bot || 'global'); return { key: args.key, value: settings.get(args.key, { bot: args.bot }) };
+      case 'access': return accessOps(this.access, args, 'cli');
       case 'sbx-ls': return Promise.all(sandboxes.list().map(async b => ({ ...b, netMode: sandboxes.netMode(b.id), size: await sandboxes.size(b.id), path: sandboxes.work(b.id), jobs: await sandboxes.jobs(b.id) })));
       case 'sbx-new': return sandboxes.create({ name: args.name || '', host: args.path ? { path: this.hostPaths.resolve(args.path), ro: !!args.ro } : null });
       case 'sbx-exec': return sandboxes.exec(args.id, { command: args.command, timeoutSec: args.timeout, signal: meta.signal });
