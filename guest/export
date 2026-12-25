@@ -1,0 +1,24 @@
+#!/bin/bash
+# export IMAGE DIR: unpacks an image into a plain directory with the owners the jail
+# maps (container root = our first subordinate uid, guest = us), so that nothing
+# needs podman's storage at run time. Run by setup.sh.
+set -euo pipefail
+image=$1 dst=$2
+[[ ! -e $dst ]] || { echo "$dst exists" >&2; exit 1; }
+c=$(podman create --network=none --uidmap 0:1:1000 --uidmap 1000:0:1 --uidmap 1001:1001:64536 --gidmap 0:1:1000 --gidmap 1000:0:1 --gidmap 1001:1001:64536 "$image" true)
+trap 'podman rm -f "$c" >/dev/null' EXIT
+new=$(mktemp -d "$dst.new-XXXXXX")
+podman unshare bash -euc '
+  m=$(podman mount "$1")
+  cp -a "$m/." "$2/"
+  podman umount "$1" >/dev/null
+  cd "$2"
+  # The root is read-only when a container starts, so what podman and gVisor mount or
+  # look for has to be there already.
+  mkdir -p dev/shm dev/pts dev/mqueue proc sys tmp run/egress work inbox
+  ln -sfn /proc/mounts etc/mtab
+  touch run/.containerenv etc/hostname etc/resolv.conf
+  chown -h --reference=usr dev dev/* proc sys run/.containerenv etc/mtab etc/hostname etc/resolv.conf
+  chmod 755 .
+' export "$c" "$new"
+mv -T "$new" "$dst" # complete or not there at all

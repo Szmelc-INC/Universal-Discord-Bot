@@ -1,0 +1,56 @@
+#!/bin/bash
+# The second wall. gVisor keeps a guest away from our kernel; this keeps whoever
+# got through gVisor away from everything of ours.
+#
+#   jail WORK rw|ro INBOX NET|- RUNSC ROOTFS PODMAN COMMAND...
+#
+# Runs as root of new user, mount, pid, net, ipc and uts namespaces (see _jail() in
+# src/guestbox.js) and builds the only file system podman, gVisor and anything that
+# escapes from them will ever see: /usr, a few made-up files and this one box.
+# No home, no /run of ours, no sockets, no devices, no processes, no network, and none
+# of the user's groups (a member of "libvirt" or "docker" is as good as root).
+set -eu
+PATH=/usr/bin
+work=$1 mode=$2 inbox=$3 net=$4 runsc=$5 rootfs=$6 podman=$7
+shift 7
+umask 022
+new=/mnt # private to us; nothing of ours is ever below it
+mount -t tmpfs -o size=48m,mode=755,nosuid,nodev jail $new
+cd $new
+mkdir -p usr etc/containers proc dev/pts dev/shm run/podman tmp root box/{work,inbox,net} rootfs runsc podman old
+
+show() { mount --bind "$1" "$new/$2"; mount -o "remount,bind,nosuid,nodev,$3" "$new/$2"; }
+show /usr usr ro
+show "$work" box/work "$mode"
+show "$inbox" box/inbox ro
+[[ $net == - ]] || show "$net" box/net ro
+show "$runsc" runsc ro
+show "$rootfs" rootfs ro
+show "$podman" podman ro
+for l in bin sbin; do ln -s usr/bin $l; done
+for l in lib lib64; do ln -s usr/lib $l; done
+for d in null zero full random urandom tty; do : > dev/$d; mount --bind /dev/$d dev/$d; done
+mount -t devpts -o newinstance,ptmxmode=0666,mode=620 devpts dev/pts
+ln -s pts/ptmx dev/ptmx
+ln -s /proc/self/fd dev/fd
+mount -t tmpfs -o size=16m,mode=1777,nosuid,nodev shm dev/shm
+mount -t proc -o nosuid,nodev,noexec proc proc
+mkdir -p sys
+mount -t sysfs -o ro,nosuid,nodev,noexec sysfs sys
+mount -t cgroup2 -o ro,nosuid,nodev,noexec cgroup2 sys/fs/cgroup # podman insists; our own subtree only
+[[ ! -e /etc/ld.so.cache ]] || cp /etc/ld.so.cache etc/
+printf 'root:x:0:0::/root:/usr/bin/false\n' > etc/passwd
+printf 'root:x:0:\n' > etc/group
+printf '127.0.0.1 localhost\n' > etc/hosts
+: > etc/resolv.conf
+printf '{"default":[{"type":"reject"}]}\n' > etc/containers/policy.json # nothing is ever pulled
+cp podman/containers.conf podman/storage.conf etc/containers/
+
+pivot_root . old
+umount -l /old
+rmdir /old
+cd /
+mount -o remount,ro,nosuid,nodev /  # below, only /run, /tmp and /dev/shm stay writable
+mount -t tmpfs -o size=32m,mode=755,nosuid,nodev run /run
+mount -t tmpfs -o size=8m,mode=1777,nosuid,nodev tmp /tmp
+exec /podman/enter "$@"

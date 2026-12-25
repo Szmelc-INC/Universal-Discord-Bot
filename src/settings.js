@@ -35,8 +35,10 @@ const SCHEMA = {
     'crates.io', '*.crates.io', 'proxy.golang.org', 'sum.golang.org', 'nodejs.org',
   ], 'Domains guests with network may reach (own list; the owner\'s netAllow never applies to guests)',
   'Domeny dostępne gościom z siecią (osobna lista; netAllow właściciela nigdy nie dotyczy gości)', { pattern: /^(\*\.)?([a-z0-9-]+\.)+[a-z0-9-]{2,}$/, long: true }),
-  guestConcurrent: def('guests', 'int', 2, 'Runs of guests at the same time, besides the owner\'s', 'Ile przebiegów gości naraz, poza przebiegami właściciela', { min: 1, max: 6, global: true }),
-  guestRunsPerHour: def('guests', 'int', 60, 'Runs per hour, all guests together (0 = none)', 'Przebiegi na godzinę, wszyscy goście łącznie (0 = wcale)', { min: 0, max: 1000, global: true }),
+  teamConcurrent: def('guests', 'int', 2, 'Runs of the team (szmelc) at the same time, besides everybody else\'s', 'Ile przebiegów ekipy (szmelc) naraz, niezależnie od reszty', { min: 1, max: 6, global: true }),
+  teamRunsPerHour: def('guests', 'int', 120, 'Runs per hour, the whole team together (0 = none)', 'Przebiegi na godzinę, cała ekipa łącznie (0 = wcale)', { min: 0, max: 1000, global: true }),
+  guestConcurrent: def('guests', 'int', 2, 'Runs of other guests at the same time, besides everybody else\'s', 'Ile przebiegów pozostałych gości naraz, niezależnie od reszty', { min: 1, max: 6, global: true }),
+  guestRunsPerHour: def('guests', 'int', 60, 'Runs per hour, all other guests together (0 = none)', 'Przebiegi na godzinę, wszyscy pozostali goście łącznie (0 = wcale)', { min: 0, max: 1000, global: true }),
   // tools
   toolExec: def('tools', 'enum', 'allow', 'Run commands inside the sandbox', 'Komendy wewnątrz sandboxa', { choices: TOOL }),
   toolWebSearch: def('tools', 'enum', 'allow', 'WebSearch tool', 'Narzędzie WebSearch', { choices: TOOL }),

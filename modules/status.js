@@ -32,9 +32,10 @@ function shortPanel(ctx, actor) {
   const { harness } = ctx;
   const mine = [...harness.running.values(), ...harness.queue].filter(r => r.actor.id === actor.id);
   const guests = [...harness.running.values()].filter(r => r.guest).length;
+  const places = ctx.settings.get('guestConcurrent') + ctx.settings.get('teamConcurrent');
   return card([
     text(`### ${L('Status', 'Status')} · ${plain(ctx.client.user.username)}`),
-    text(`${L('Online', 'Działa')} · ${L('guest runs', 'przebiegi gości')} ${guests}/${ctx.settings.get('guestConcurrent')} · ${L('in line', 'w kolejce')} ${harness.queue.filter(r => r.guest).length}`),
+    text(`${L('Online', 'Działa')} · ${L('guest runs', 'przebiegi gości')} ${guests}/${places} · ${L('in line', 'w kolejce')} ${harness.queue.filter(r => r.guest).length}`),
     mine.length > 0 && text(mine.map(r => `▸ ${code(r.s.id)} ${clip(plain(r.s.title), 60)} · ${r.turn.status === 'queued' ? L('queued', 'w kolejce') : `<t:${Math.floor(r.live.at / 1000)}:R>`}`).join('\n')),
     row(button(L('Refresh', 'Odśwież'), 'status:refresh', 'primary'), actor.can('chat') && button(L('Sessions', 'Sesje'), 'session:list:0')),
   ], { color: ctx.settings.get('accentColor', { bot: ctx.bot }) });

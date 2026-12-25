@@ -62,7 +62,7 @@ test('boxes: forwarding by id, profiles, failing closed', async () => {
   assert.deepEqual(b.inside(g), { work: '/work', inbox: '/inbox' });
   assert.equal(b.inside(h).work, b.work(h));
   assert.equal(b.runner(h), null);
-  assert.deepEqual(b.runner(g).slice(-3), ['--socket', socketPath, g]);
+  assert.deepEqual(b.runner(g).slice(-3), ['--socket', path.join(b.runDir(g), 'exec', 'sock'), g], 'not the control socket of the bot');
   assert.deepEqual(b.list({ owner: '1' }).map(m => m.id), [g]);
   assert.deepEqual(b.list({ owner: '2' }), []);
   assert.equal(b.list().length, 2);
@@ -88,7 +88,7 @@ test('boxes: forwarding by id, profiles, failing closed', async () => {
   await b.configure(g, PROFILE);
   assert.equal(await b.decide(g, 'ok.example.com'), false);
 
-  const off = make({ guestRoot: path.join(TMP, 'off'), runscRoot: path.join(TMP, 'none') });
+  const off = make({ guestRoot: path.join(TMP, 'off'), share: path.join(TMP, 'none') });
   const id = off.createGuest({ owner: '1', profile: PROFILE }).id;
   await assert.rejects(off.exec(id, { command: 'id' }), /gVisor .* not installed; run guest\/setup\.sh/);
   // one side failing does not keep the other from recovering
@@ -134,8 +134,8 @@ test('guest: network allowlist is its own, narrower than the owner\'s', () => {
 });
 
 const { pins } = b.guests;
-const usable = fs.existsSync(path.join(os.homedir(), '.local/share/agentbot/runsc', pins.version, 'runsc'))
-  && spawnSync('/usr/bin/podman', ['image', 'exists', pins.image]).status === 0
+const share = path.join(os.homedir(), '.local/share/agentbot');
+const usable = fs.existsSync(path.join(share, 'runsc', pins.version, 'runsc')) && fs.existsSync(path.join(share, 'rootfs', pins.image))
   && spawnSync('/usr/bin/systemd-run', ['--user', '--quiet', '--wait', '--collect', '/usr/bin/true']).status === 0;
 const skip = !usable && 'needs guest/setup.sh and a systemd user session';
 
@@ -300,7 +300,7 @@ test('guest-exec: stdin, output, exit code, disconnect', { skip }, async t => {
   const id = guest();
   const server = await ipc.createServer(socketPath, (op, args, meta) => App.prototype.handle.call({ sandboxes: b }, op, args, meta));
   t.after(() => server.close());
-  const [file, ...pre] = b.runner(id);
+  const [file, ...pre] = [process.execPath, path.join(__dirname, '../bin/guest-exec'), '--socket', socketPath, id];
   const go = (argv, input) => new Promise(resolve => {
     const c = spawn(file, [...pre, '--', ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
     const out = [];
@@ -339,10 +339,25 @@ test('guest-exec: stdin, output, exit code, disconnect', { skip }, async t => {
 test('guest: hostUnit runs our program in the slice of the box', { skip }, async () => {
   const id = guest();
   const lines = [];
-  const r = await b.hostUnit(id, ['/usr/bin/bash', '-c', 'cat; cat /proc/self/cgroup; exit 2'], { stdin: 'hi\n', onLine: l => lines.push(l) });
+  let units = '';
+  const r = await b.hostUnit(id, ['/usr/bin/bash', '-c', 'cat; sleep 0.5; exit 2'], { stdin: 'hi\n', onLine: l => { lines.push(l); units = spawnSync('/usr/bin/systemctl', ['--user', 'show', '-p', 'ControlGroup', '--value', `agentbot-guests-${id}-w*`], { encoding: 'utf8' }).stdout; } });
   assert.equal(r.code, 2);
   assert.equal(lines[0], 'hi');
-  assert.match(lines[1], new RegExp(`agentbot-guests-${id}\\.slice/agentbot-guests-${id}-w`));
+  assert.match(units, new RegExp(`agentbot-guests-${id}\\.slice/agentbot-guests-${id}-w`));
+
+  // It sees this box, WRAPI and a socket for commands in this box; nothing else of ours.
+  const other = guest({}, '2');
+  const say = async (script, box = id) => { const out = []; const x = await b.hostUnit(box, ['/usr/bin/bash', '-c', script], { onLine: l => out.push(l) }); return `${out.join('\n')}\n${x.stderr}`; };
+  const runner = b.runner(id).join(' ');
+  const seen = await say(`ls -A ${os.homedir()} /run ${b.work(other)} 2>&1; echo x > ${b.work(id)}/w; ${runner} -- cat /work/w`);
+  assert.doesNotMatch(seen, /\.ssh|\.config|\.bashrc|dbus|wayland/);
+  assert.match(seen, /cannot access/, 'no other box');
+  assert.deepEqual(fs.readdirSync(os.homedir()).filter(f => f !== path.relative(os.homedir(), __dirname).split('/')[0] && seen.split('\n').includes(f)), [], 'nothing in the home directory but the way to our code');
+  assert.match(seen, /^x$/m, 'the runner reaches the box');
+  const ask = `const s=require("net").connect("${path.join(b.runDir(id), 'exec', 'sock')}");s.write(JSON.stringify({v:1,id:1,op:"status",args:{}})+String.fromCharCode(10));s.on("data",d=>{console.log(String(d));process.exit()})`;
+  const wrong = await say(`${runner.replace(new RegExp(`${id}$`), other)} -- id 2>&1; ${process.execPath} -e '${ask}'`);
+  assert.equal(wrong.match(/not here/g)?.length, 2, wrong);
+  await b.remove(other);
   await b.remove(id);
   assert.equal(b.has(id), false);
 });
@@ -363,4 +378,56 @@ test('guest: a job cannot flood the journal, old attachments make room', { skip 
     assert.deepEqual(left.sort(), ['a3.bin', 'a4.bin']);
     assert.throws(() => gb.addInbox(id, 'big', Buffer.alloc(3 * 2 ** 20)), /larger than/);
   } finally { await gb.remove(id); }
+});
+
+// Stands in for a guest who broke out of gVisor: a shell in the place of podman, with
+// more rights (root of the jail) than they would have. Looks and tries, harmlessly:
+// should the jail ever fail, this must not hurt the machine the tests run on.
+test('jail: nothing of the host behind gVisor', { skip }, async () => {
+  const id = guest({ net: true });
+  const other = guest({}, '2');
+  await sh(id, 'true'); // the proxy socket exists
+  const jail = script => {
+    const r = spawnSync('/usr/bin/systemd-run', ['--user', '--quiet', '--pipe', '--wait', '--collect', '--expand-environment=no', '--', ...b.guests._jail(id, b.meta(id).profile, ['/usr/bin/bash', '-c', script])], { encoding: 'utf8', timeout: 20000 });
+    return r.stdout + r.stderr;
+  };
+  const out = jail(`grep ^Groups /proc/self/status; ls -A / /home /root /run /tmp /box 2>&1; ls /dev; echo "procs $(ls -d /proc/[0-9]* | wc -l)"; cut -d: -f1 /proc/net/dev; env; cat /etc/passwd; cut -d' ' -f4,5 /proc/self/mountinfo`);
+  assert.match(out, /^Groups:\s*$/m, 'none of our groups');
+  assert.match(out, /cannot access '\/home'/);
+  assert.doesNotMatch(out, /libvirt|docker|dbus|wayland|kvm|\bsd[a-z]\b|nvme/, out);
+  assert.ok(Number(/^procs (\d+)$/m.exec(out)[1]) <= 8, out);
+  assert.match(out, /^\s*lo$/m);
+  assert.doesNotMatch(out, /^\s*(en|eth|wl|docker|virbr)\w*$/m);
+  const tries = jail(`umount -l /box/work 2>&1; mkdir -p /run/x; mount --bind /proc/1/root /run/x 2>&1; ls /run/x/home 2>&1
+mount -o remount,rw,bind /usr 2>&1; [[ -w /usr/bin/bash || -w /proc/sysrq-trigger || -w /proc/sys/kernel/core_pattern ]] && echo WRITABLE
+mknod /run/disk b 8 0 2>&1; dmesg 2>&1 | head -1; (echo > /dev/tcp/127.0.0.1/8787) 2>&1; true`);
+  assert.doesNotMatch(tries, /WRITABLE/);
+  assert.match(tries, /cannot access '\/run\/x\/home'/, tries);
+  assert.match(tries, /mknod: .*not permitted/);
+  assert.match(tries, /8787: (Network is unreachable|Connection refused)/);
+  assert.ok(fs.existsSync(b.work(id)) && fs.existsSync(b.work(other)));
+});
+
+test('guest: traffic and writes are counted, not only what stays', { skip }, async () => {
+  const id = guest({ net: true });
+  const get = 'curl -sS -m 5 -p http://ok.example.com:443/';
+  await sh(id, get);
+  const { net: n } = b.guests._state(id);
+  assert.ok(n.done > 100, 'counted');
+  n.done = 3 * 1024 ** 3;
+  assert.match((await sh(id, get)).output, /403/);
+  n.since -= 3700e3;
+  assert.match((await sh(id, get)).output, /HELLO/, 'a new hour');
+  fs.mkdirSync(path.join(os.homedir(), '.cache'), { recursive: true });
+  const disk = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'agentbot-gtest-')); // /tmp may be memory, where nothing is written
+  const small = make({ guestRoot: disk, writtenMb: 100 });
+  const { id: s } = small.createGuest({ name: 't', bot: 'agents', owner: '1', profile: PROFILE });
+  try {
+    const r = await small.exec(s, { command: 'for i in $(seq 30); do head -c 20M /dev/zero > same; sleep 0.3; done; echo survived' });
+    assert.equal(r.reason, 'disk', r.output);
+  } finally {
+    await small.remove(s);
+    small.close();
+    fs.rmSync(disk, { recursive: true, force: true });
+  }
 });
