@@ -8,7 +8,7 @@ const { Refusal, publicMessage } = require('../src/policy');
 const { SCHEMA } = require('../src/settings');
 const { tilde } = require('../src/hostpath');
 const { engineOf } = require('../src/models');
-const { modelSelects, modelOptions, suggestModels, suggestPaths } = require('./_lib/pickers');
+const { modelSelects, modelOptions, suggestModels, suggestPaths, choosable } = require('./_lib/pickers');
 
 const { text, small, sep, row, button, option, select, card, show, desc, code, plain, clip, ago } = ui;
 const PAGE = 6;
@@ -25,7 +25,7 @@ const picksModel = a => ['models.pick', 'models.crew', 'models.claude'].some(c =
 function promptModal(ctx, actor, { id, title, full, sandbox }) {
   const { L } = ctx;
   const g = k => ctx.settings.get(k, { bot: ctx.bot });
-  const models = full && picksModel(actor) ? modelOptions(ctx, actor) : [];
+  const models = full && picksModel(actor) ? modelOptions(ctx, choosable(ctx, actor)) : [];
   return ui.modal(id, title,
     ui.field(L('What should be done?', 'Co zrobić?'), ui.input('prompt', { long: true, max: Math.min(4000, actor.owner ? 4000 : actor.limits.promptChars) })),
     models.length > 0 && ui.field('Model', ui.pick('model', models, { placeholder: ctx.models.get(g(actor.owner ? 'model' : 'guestModel')).label })),
@@ -144,7 +144,7 @@ const actions = {
     const s = mine(i, ctx, id);
     const cur = s.overrides.model ?? ctx.settings.get(ctx.harness.isGuest(s) ? 'guestModel' : 'model', { bot: s.bot });
     await show(i, card([
-      text(`### Model\n${plain(ctx.models.get(cur).label)} ${code(cur)}`), ...modelSelects(ctx, `session:opt:${id}:model`, cur, ctx.actor(i)),
+      text(`### Model\n${plain(ctx.models.get(cur).label)} ${code(cur)}`), ...modelSelects(ctx, `session:opt:${id}:model`, cur, choosable(ctx, ctx.actor(i))),
       row(button(ctx.L('Back', 'Wróć'), `session:open:${id}`)),
     ], { color: colorOf(ctx) }));
   },
@@ -281,7 +281,7 @@ module.exports = {
   async autocomplete(i, ctx) {
     const f = i.options.getFocused(true);
     const actor = ctx.actor(i);
-    if (f.name === 'model') return i.respond(suggestModels(ctx, f.value, actor));
+    if (f.name === 'model') return i.respond(suggestModels(ctx, f.value, choosable(ctx, actor)));
     if (f.name === 'path') return i.respond(actor.owner ? suggestPaths(ctx, f.value) : []);
     const q = f.value.toLowerCase();
     return i.respond(ctx.sandboxes.list(actor.owner ? {} : { owner: actor.id }).filter(b => `${b.id} ${b.name}`.toLowerCase().includes(q)).slice(0, 25).map(b => ({ name: clip(`${b.id} · ${b.name || '-'}`, 100), value: b.id })));

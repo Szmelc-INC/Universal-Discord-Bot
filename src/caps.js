@@ -6,7 +6,7 @@
 const cap = (en, pl, extra = {}) => ({ en, pl, ...extra });
 
 // locked:    owner only, whatever the rules say. Not grantable.
-// sensitive: grantable, but only by naming it; a "*" rule does not include it.
+// sensitive: grantable, but only by naming it; a "*" rule never allows it, but denies it.
 const CAPS = {
   chat: cap('Talk to the bot', 'Rozmowa z botem'),
   dm: cap('Use the bot in direct messages', 'Używanie bota w prywatnych wiadomościach'),

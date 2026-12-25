@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { normalize } = require('../src/config');
 const { App } = require('../src/app');
-const { makeAccess, makeBoxes } = require('./fakes');
+const { makeBoxes } = require('./fakes');
 const ui = require('../src/ui');
 
 const ME = '1583437937490661438';
@@ -42,10 +42,13 @@ function setup(agent, settings = {}) {
   process.env.AGENTBOT_STATE = path.join(TMP, `state-${process.pid}-${++dir}`);
   const config = normalize({ ownerId: OWNER, allowedGuilds: [GUILD], bots: { opus: { label: 'Opus' }, agents: { settings: { model: 'sonnet' } } }, settings: { liveEditMs: 1000, ...settings } });
   const app = new App({
-    config, access: makeAccess({ file: path.join(process.env.AGENTBOT_STATE, 'access.json'), auditFile: path.join(process.env.AGENTBOT_STATE, 'audit.jsonl'), config }),
+    config,
     sandboxes: a => makeBoxes({ root: path.join(process.env.AGENTBOT_STATE, 'sandboxes'), runRoot: path.join(TMP, `run-${dir}`, 'sbx'), settings: a.settings }),
     tokens: { opus: 'x', agents: 'y' }, agent, socketPath: path.join(TMP, `run-${dir}`, 's.sock'),
   });
+  app.models.refresh = async () => {};
+  const site = (id, login = false) => ({ id: `wrapi:${id}`, label: id, about: '', engine: 'wrapi', efforts: [], status: 'ok', login });
+  app.models.sites = ['chain/council', 'chain/translate', 'chain/build', 'chain/watch', 'chain/my-own', 'mercury', 'chatgpt'].map(id => site(id)).concat(site('private', true));
   app.harness.tickMs = 5;
   app.sandboxes.tree = async () => ['a.txt (3 B)']; // no bwrap needed here
   const log = [];

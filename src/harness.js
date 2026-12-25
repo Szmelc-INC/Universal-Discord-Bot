@@ -25,6 +25,7 @@ const WAITING_EACH = 3; // runs a guest may have in line besides the running one
 const WAITING_ALL = 20; // the same for all guests together
 const LEGACY = { id: 'owner', name: 'owner', group: 'owner', owner: true }; // author of turns from before guests
 const fromOf = t => t.from || LEGACY;
+const DEFAULT_MODEL = 'wrapi:auto'; // for guests, when nothing else is allowed
 const KNOWN = new Set(['aborted', 'max_turns', 'timeout']); // error codes cards.js has words for
 const CDN = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
 
@@ -63,12 +64,13 @@ function handoff(s, { maxChars, tree = [], recall = true }, tag = '') {
 
 class Harness {
   // engines: { claude(run), wrapi(run) }, same contract (see agent.js)
-  constructor({ settings, sessions, sandboxes, access, ownerId, engines, models, hostPaths, budget = async () => null, log = () => {}, tickMs = 500 }) {
-    Object.assign(this, { settings, sessions, sandboxes, access, ownerId, engines, models, hostPaths, budget, log, tickMs });
+  constructor({ settings, sessions, sandboxes, access, ownerId, homeGuild = null, engines, models, hostPaths, budget = async () => null, log = () => {}, tickMs = 500 }) {
+    Object.assign(this, { settings, sessions, sandboxes, access, ownerId, homeGuild, engines, models, hostPaths, budget, log, tickMs });
     this.queue = [];
     this.running = new Map(); // session id -> run
     this.pending = new Map(); // pid -> waiting question/approval
-    this.tickets = new Set(); // guests' runs from admission to the end: { id, ctl, direct }
+    this.tickets = new Set(); // guests' runs from admission to the end: { id, actor, ctl, direct }
+    this.seen = new Map();    // guest -> actor of their last run
     this.guestStarts = [];    // when guests' runs of the last hour were admitted
     this.surfaceFor = async () => { throw new Error('no Discord connection'); }; // (bot, channelId|null) => surface
     sandboxes.onAsk = (meta, host) => this._askNetwork(meta, host);
@@ -117,15 +119,21 @@ class Harness {
     return s;
   }
 
-  mayModel(actor, id) { return actor.owner || actor.can(engineOf(id) === 'claude' ? 'models.claude' : id.startsWith('wrapi:chain/') ? 'models.crew' : 'models.pick'); }
+  // Typed, picked or stored: guests only get what is on the allowlist for them
+  // (models.forGuests) and covered by their rights.
+  mayModel(actor, id) {
+    if (actor.owner || id === DEFAULT_MODEL) return true;
+    if (engineOf(id) === 'claude') return actor.can('models.claude');
+    return this.models.forGuests(id) && actor.can(id.startsWith('wrapi:chain/') ? 'models.crew' : 'models.pick');
+  }
 
-  // Guests: their choice while they may choose, else guestModel; a Claude one
-  // there still needs models.claude, so a setting cannot hand out usage.
+  // Guests: their choice while they may choose, else guestModel, which config.json
+  // or an older catalog may have set to something that is not for them.
   _model(actor, s) {
     if (actor.owner) return this.opt('model', s);
     if (s.overrides.model && this.mayModel(actor, s.overrides.model)) return s.overrides.model;
     const m = this.settings.get('guestModel', { bot: s.bot });
-    return engineOf(m) === 'claude' && !actor.can('models.claude') ? 'wrapi:auto' : m;
+    return this.models.forGuests(m) || (engineOf(m) === 'claude' && actor.can('models.claude')) ? m : DEFAULT_MODEL;
   }
 
   profile(actor) {
@@ -197,7 +205,8 @@ class Harness {
     const r = this.access.take(actor);
     if (r?.ok !== true) this._no(actor.bot, 'Your runs are used up. /me shows your limits.', 'Twoje przebiegi się skończyły. /me pokazuje limity.');
     this.guestStarts.push(Date.now());
-    const ticket = { id: actor.id, direct, ctl: new AbortController() };
+    this.seen.set(actor.id, actor);
+    const ticket = { id: actor.id, actor, direct, ctl: new AbortController() };
     this.tickets.add(ticket);
     return ticket;
   }
@@ -347,6 +356,22 @@ class Harness {
     const n = this._stop(r => r.guest && hit(r.actor.id)) + direct.length;
     await Promise.allSettled(this.sandboxes.list().filter(b => hit(b.owner)).map(b => this.sandboxes.stop(b.id)));
     return n;
+  }
+
+  // After a change of rights, and every minute for those that ran out: ends what
+  // belongs to people who may not talk to the bot any more. A run is judged where
+  // it was started; a box, which may have jobs, goes when its owner has no place left.
+  async enforce() {
+    this._stop(r => r.guest && !this._still(r.actor));
+    for (const t of this.tickets) if (t.direct && !this._still(t.actor)) t.ctl.abort();
+    const known = new Map(); // guest -> where they have used the bot from
+    const add = a => { if (a?.place && a.id !== this.ownerId) known.set(a.id, [...(known.get(a.id) || []), a]); };
+    for (const s of this.sessions.list({ limit: Infinity, filter: x => this.isGuest(x) })) for (const t of s.turns) add(t.from);
+    for (const a of this.seen.values()) add(a);
+    const holders = new Map(this.sandboxes.list().filter(b => b.owner && b.running).map(b => [b.owner, b.bot]));
+    const lost = [...holders].filter(([id, bot]) => !(known.get(id) || [{ id, bot, place: { guildId: this.homeGuild } }]).some(a => this._still(a))).map(([id]) => id);
+    await Promise.all(lost.map(id => this.stopGuests(id)));
+    return lost;
   }
 
   async remove(actor, sessionId, { sandbox = false } = {}) { await this._remove(this.own(actor, sessionId), sandbox); }
