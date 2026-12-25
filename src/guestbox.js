@@ -233,7 +233,8 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     const l = this._state(id);
     const st = fs.statfsSync(this.root);
     if (st.bavail * st.bsize < MIN_FREE) throw new Error('too little free disk space; sandboxes are paused');
-    const [, , , u] = await Promise.all([this._ready(), this._limits(id, p), p.net && this._openProxy(id, l), this._usage(id)]);
+    await this._ready();
+    const [, , u] = await Promise.all([this._limits(id, p), p.net && this._openProxy(id, l), this._usage(id)]);
     // Over the limit a box still runs, so that files can be deleted: nothing can be
     // written (fsize=0) and the watchdog kills at any growth. Twice as many files as allowed is too many even for that.
     const max = { kb: p.diskMb * 1024, files: this._files(p) };
