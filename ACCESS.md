@@ -147,6 +147,13 @@ caller goes away. Own errors: stderr and code 125; timeout: 124. It refuses `bâ€
 `guest/setup.sh` (`agentbot guest setup`) installs the pinned gVisor and builds the image; run it again after a change in
 `guest/`. `agentbot guest status` shows both, the use of the slice and all boxes.
 
+The pin moves forward about once a month, since gVisor fixes reach us only that way: `guest/bump-runsc`
+(`agentbot guest bump`) sets `RUNSC_VERSION`/`RUNSC_SHA512` to the newest `YYYYMMDD.N` release with its published
+checksum (`--check` only tells: exit 10 = newer). Then `guest/setup.sh` installs it next to the old runtime, `npm test`
+must run the guest box tests (they skip when the pinned runtime is missing), and the commit lands like any other. A
+running bot keeps its runtime until it restarts, so install before the new pin goes live; setup prints the old runtimes
+to remove afterwards.
+
 ## 5. Provenance: `src/provenance.js`
 
 The model must know who wrote what, where, that it came through Discord, and what weight it has. Built by us, never by the

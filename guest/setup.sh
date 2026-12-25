@@ -4,8 +4,8 @@
 # directory. src/guestbox.js reads the pins and computes the same image tag.
 set -euo pipefail
 
-RUNSC_VERSION=20261221.0
-RUNSC_SHA512=d0c91b4fc45192c864f18097fbe455f475c7841c361fa1509686769693525e5eb4f3d30e1ddebc2fa3bd49aca3b9ef954c2459c108c12a290df95ba237db116f
+RUNSC_VERSION=20261225.0
+RUNSC_SHA512=d210c3ad2b3f05310d884e153e9a6fedd96b4a243e7756d8f5ae40137f380633a7b0c5189e62ec09fe0f9ac7f4453abd043e727abb185903e2837459851f3c59
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 share=$HOME/.local/share/agentbot
@@ -33,6 +33,7 @@ else
   tar --zstd --no-same-owner -xf "$tarball" -C "$new"
   chmod 755 "$new"
   mv -T "$new" "$dir"
+  rm -f "$tarball"
   echo "runsc $RUNSC_VERSION: installed in $dir"
 fi
 "$dir/runsc" --version | head -1
@@ -47,6 +48,10 @@ else
   echo "image $tag: $(podman unshare du -sh "$rootfs" | cut -f1) in $rootfs"
 fi
 unshare --map-root-user --map-auto --mount --pid --net --cgroup --fork true || die "this kernel does not allow unprivileged user namespaces"
+# A running bot keeps the runtime and image it started with until it restarts.
+for old in "$base"/*; do
+  [[ $old == "$dir" ]] || echo "old runtime, no longer used after a bot restart: rm -rf '$old'"
+done
 for old in "$share"/rootfs/*; do
   [[ $old == "$rootfs" ]] || echo "old image, no longer used: podman unshare rm -rf '$old'"
 done
