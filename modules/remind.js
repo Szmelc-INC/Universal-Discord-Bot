@@ -12,11 +12,16 @@ const YEAR = 365 * 864e5;
 const TRIES = 5;
 const RETRY = 5 * 60e3;
 
-let items = []; // { id, user: { id, name, display }, place, text, at, made, tries?, next? }
+let items = null; // read on first use: { id, user: { id, name, display }, place, text, at, made, tries?, next? }
 let sending = null;
 
 const fileOf = ctx => path.join(ctx.dataDir, `${ctx.bot}.json`);
 const save = ctx => writeJson(fileOf(ctx), items);
+// A broken file makes every use fail instead of being overwritten.
+function load(ctx) {
+  if (items) return;
+  try { items = JSON.parse(fs.readFileSync(fileOf(ctx), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; items = []; }
+}
 const mine = actor => items.filter(r => r.user.id === actor.id).sort((a, b) => a.at - b.at);
 const stamp = (ms, style) => `<t:${Math.floor(ms / 1000)}:${style}>`;
 
@@ -78,6 +83,7 @@ async function present(ctx, { user, place }) {
 }
 
 async function deliver(ctx, now) {
+  load(ctx);
   for (const r of items.filter(x => (x.next ?? x.at) <= now)) {
     const { guildId, guildName, channelId, channelName, parentId } = r.place;
     const who = { userId: r.user.id, bot: ctx.bot, guildId, channelId, parentId };
@@ -123,19 +129,19 @@ module.exports = {
   }],
 
   async execute(i, ctx) {
+    load(ctx);
     const actor = ctx.actor(i);
     const sub = i.options.getSubcommand();
     const out = sub === 'me' ? add(i, ctx) : sub === 'cancel' ? cancel(ctx, actor, i.options.getString('id')) : list(ctx, actor);
     await show(i, card([text(out)], { color: ctx.settings.get('accentColor', { bot: ctx.bot }) }));
   },
   async autocomplete(i, ctx) {
+    load(ctx);
     const q = i.options.getFocused().toLowerCase();
     await i.respond(mine(ctx.actor(i)).filter(r => `${r.id} ${r.text}`.toLowerCase().includes(q)).map(r => ({ name: clip(`${r.id} · ${new Date(r.at).toLocaleString('pl')} · ${oneLine(r.text)}`, 100), value: r.id })));
   },
 
   init(ctx) {
-    // A broken file fails the module instead of being overwritten.
-    try { items = JSON.parse(fs.readFileSync(fileOf(ctx), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; items = []; }
     ctx.setInterval(() => check(ctx), 15e3).unref();
   },
   dispose() { return sending; }, // the next instance reads the file this round still writes

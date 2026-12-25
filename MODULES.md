@@ -46,6 +46,7 @@ are in `src/ui.js`; `ctx.L('English', 'Polski')` picks the interface language.
 `ctx` gives the module the following:
 - `bot` (name of the bot this instance runs in; every bot loads its own copy), `L`;
 - `actor(interactionOrMessage)` (who is asking: ACCESS.md, section 2), `needs(command)`, `surface(channelId, actor)`, `refuse(x, text)` (rate limited);
+- `surface().post(payload, { replyTo, ping, mention })`: `mention` is the one user id whose `<@id>` in the payload may ping;
 - `app`, `access`, `harness`, `sessions`, `sandboxes`, `settings`, `models`, `hostPaths` (shared by all bots);
 - `name`, `client` (getter), `config`, `policy`, `inbox`, `log(...)`, `dataDir`;
 - `core`:
@@ -55,6 +56,8 @@ are in `src/ui.js`; `ctx.L('English', 'Polski')` picks the interface language.
 
 Rules:
 - **Never** call `client.on()` directly. Export `events` so reloads cannot leak listeners.
+- Runs with a ready-made instruction: `modules/_lib/task.js` (`start`, `readable`, `quote`, `digest`). Texts of others go into `quoted` or `context`, never into the prompt.
+- `dataDir` is shared by all bots; put `ctx.bot` in file names when each instance keeps its own state.
 - Send only through `ctx.core`. It enforces the guild and user allowlist.
 - Ids in buttons can be forged. Before touching a session or box: `ctx.harness.own(actor, session)` / `ownBox(actor, id)`.
 - What a guest may read when something fails is a `Refusal` (src/policy.js); other errors are only logged.
@@ -73,6 +76,10 @@ Reload is transactional:
 | `reload` | `/reload [module]` | none | Hot-reload modules (owner only). |
 | `help` | `/help [topic]` | `list` | Guide; the command list is generated from the loaded modules. |
 | `session` | `/new`, `/sessions`, `/stop` | none | DMs, replies and mentions into agent sessions; all session buttons. |
+| `ask` | `/ask question [file] [model]` | none | One question; replying to the answer continues it. |
+| `tools` | `/tldr`, `/translate`; message menu: Summarize / explain, Translate, Fact-check, Run code | none | Text tools. Other people's texts are passed as data blocks. |
+| `crew` | `/crew question kind` | none | One question for a WRAPI chain (council, debate, research, …). |
+| `remind` | `/remind me\|list\|cancel` | none | Own reminders, one file per bot in `dataDir`. |
 | `sandbox` | `/run`, `/sandbox` | none | Code runner, file browser, jobs, network mode. |
 | `config` | `/config [key] [value] [scope]` | none | Runtime settings. |
 | `me` | `/me` | none | Own group, rights, limits and usage. |

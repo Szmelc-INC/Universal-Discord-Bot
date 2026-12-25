@@ -69,7 +69,7 @@ test('commands fit Discord\'s limits', async () => {
     for (const x of o.options || []) walk(x, depth + 1);
   };
   for (const c of all) {
-    if (c.type === 3) { assert.equal(c.description, undefined); for (const s of [c.name, ...Object.values(c.name_localizations)]) assert.ok(s.length >= 1 && s.length <= 32); } else walk(c, 0);
+    if (c.type > 1) { assert.equal(c.description, undefined); for (const s of [c.name, ...Object.values(c.name_localizations || {})]) assert.ok(s.length >= 1 && s.length <= 32); } else walk(c, 0);
   }
 });
 

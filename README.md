@@ -22,6 +22,8 @@ lives on that repository's `agent` branch (Node >= 22.12, discord.js 14, Claude 
 |---|---|
 | `/help` | Guide with topics |
 | `/new`, `/sessions`, `/stop` | Start with chosen model, effort, host directory or sandbox; browse and manage, stop everything |
+| `/ask`, `/crew` | One question for one AI, or for several working together |
+| `/tldr`, `/translate`, `/remind` | Summary of the channel, translation, reminders; right-click a message → Apps: explain, translate, fact-check, run its code |
 | `/run` | Execute bash, python, node, go or C in a sandbox right away, no agent involved |
 | `/sandbox` | Files, background jobs, network log and mode, delete |
 | `/config` | Every setting, per bot or for all bots |
