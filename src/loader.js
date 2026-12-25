@@ -5,9 +5,10 @@
 // commands/events/ops):
 //   name        string, defaults to the file name
 //   description string
-//   ownerOnly   boolean, default true (slash commands only run for the owner)
+//   access      who besides the owner gets in (ACCESS.md, section 3): capability per
+//               command and per component action, `true` per event. Not listed = owner only
 //   data | commands  SlashCommandBuilder (or array) registered on allowlisted guilds
-//   execute(interaction, ctx)       slash command handler
+//   execute(interaction, ctx)       slash and context menu command handler
 //   autocomplete(interaction, ctx)
 //   events      { messageCreate(message, ctx), messageReactionAdd(reaction, user, ctx), ready(ctx) }
 //               dispatched by the core AFTER the allowlist filter; modules never
@@ -20,6 +21,8 @@
 // that or its init() fails, the old instance stays active.
 const fs = require('node:fs');
 const path = require('node:path');
+
+const { isCap } = require('./caps');
 
 const NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 
@@ -176,6 +179,18 @@ class ModuleLoader {
     return null;
   }
 
+  // Capability a guest needs for an entry of a loaded module; null = owner only.
+  // kind: 'commands' (key = command name) or 'components' (key = action).
+  needs(module, kind, key) {
+    const map = this.modules.get(module)?.mod.access?.[kind];
+    return map && Object.hasOwn(map, key) ? map[key] : null;
+  }
+
+  commandNeeds(commandName) {
+    const found = this.findCommand(commandName);
+    return found ? this.needs(found.name, 'commands', commandName) : null;
+  }
+
   async callOp(name, op, args) {
     const entry = this.modules.get(name);
     if (!entry) throw new Error(`module not loaded: ${name}`);
@@ -184,9 +199,13 @@ class ModuleLoader {
     return fn.call(entry.mod, args || {}, entry.ctx);
   }
 
-  async dispatch(event, ...args) {
+  dispatch(event, ...args) { return this._dispatch(event, args, () => true); }
+  // Only to modules that say they check the actor themselves.
+  dispatchGuest(event, ...args) { return this._dispatch(event, args, mod => mod.access?.events?.[event] === true); }
+
+  async _dispatch(event, args, filter) {
     for (const [name, entry] of this.modules) {
-      const fn = entry.mod.events?.[event];
+      const fn = filter(entry.mod) && entry.mod.events?.[event];
       if (typeof fn !== 'function') continue;
       try { await fn.call(entry.mod, ...args, entry.ctx); }
       catch (e) { this.log(`[loader] ${name}.events.${event} failed: ${e.message}`); }
@@ -207,6 +226,7 @@ class ModuleLoader {
         commands: e ? this._commandsOf(e.mod).map(c => c.name) : [],
         ops: e ? Object.keys(e.mod.ops || {}) : [],
         events: e ? Object.keys(e.mod.events || {}) : [],
+        access: e?.mod.access || {},
         error: this.errors.get(name) || null,
       };
     });
@@ -221,6 +241,23 @@ function validate(mod, name) {
   if (hasCmd && typeof mod.execute !== 'function') throw new Error('module with commands must export execute(interaction, ctx)');
   for (const [k, v] of Object.entries(mod.ops || {})) if (typeof v !== 'function') throw new Error(`ops.${k} is not a function`);
   for (const [k, v] of Object.entries(mod.events || {})) if (typeof v !== 'function') throw new Error(`events.${k} is not a function`);
+  if (mod.access !== undefined) validateAccess(mod);
+}
+
+// A typo here must not decide who gets in, so every key has to mean something.
+function validateAccess(mod) {
+  const isMap = v => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!isMap(mod.access)) throw new Error('access must be an object');
+  const commands = [].concat(mod.commands || mod.data || []).map(c => c.name);
+  for (const [kind, map] of Object.entries(mod.access)) {
+    if (!['commands', 'components', 'events'].includes(kind) || !isMap(map)) throw new Error(`access.${kind}: expected a map under commands, components or events`);
+    for (const [k, v] of Object.entries(map)) {
+      if (kind === 'events') { if (v !== true || typeof mod.events?.[k] !== 'function') throw new Error(`access.events.${k}: expected true and a handler`); continue; }
+      if (!isCap(v)) throw new Error(`access.${kind}.${k}: unknown capability ${JSON.stringify(v)}`);
+      if (kind === 'commands' && !commands.includes(k)) throw new Error(`access.commands.${k}: no such command`);
+      if (kind === 'components' && typeof mod.components !== 'function') throw new Error('access.components without a components handler');
+    }
+  }
 }
 
 module.exports = { ModuleLoader, validate, NAME_RE };
