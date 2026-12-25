@@ -21,8 +21,8 @@ a:hover { color: var(--text); }
 .skip:focus { left: 1rem; top: 1rem; z-index: 9; background: var(--mark); color: #000; padding: .5rem 1rem; }
 
 /* header: the three branches as nodes on one line */
-.top { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding-block: 1.25rem 1rem; }
-.brand { color: var(--text); font-weight: 700; text-decoration: none; letter-spacing: -.01em; }
+.top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding-block: 1.25rem 1rem; }
+.brand { display: inline-flex; align-items: center; gap: .6rem; color: var(--text); font-weight: 700; text-decoration: none; letter-spacing: -.01em; }
 .branches { border-block: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; }
 .branches ul { list-style: none; margin: 0 auto; display: grid; grid-template-columns: repeat(3, 1fr); padding-block: 0; }
 .branches a { display: block; position: relative; padding: 1.95rem 1rem .8rem 0; color: var(--silver); text-decoration: none; }
@@ -81,7 +81,7 @@ th, td { text-align: left; vertical-align: top; padding: .65rem 1.25rem .65rem 0
 thead th { color: var(--muted); font-size: .875rem; font-weight: 500; }
 tbody th { font-weight: 500; }
 .group th { padding-top: 1.75rem; font-weight: 700; color: var(--silver); }
-.cmds td:first-child { white-space: nowrap; }
+.cmds td:first-child, .cmds:not(.map) td:nth-child(3) { white-space: nowrap; }
 .tag { font-size: .8125rem; color: var(--silver); border: 1px solid #3a3a3a; border-radius: 4px; padding: .05rem .4rem; white-space: nowrap; }
 [hidden] { display: none !important; }
 @media (max-width: 40rem) {
@@ -101,7 +101,7 @@ dl { margin: 0; }
 .facts dd { margin: 0; color: var(--silver); max-width: 68ch; }
 @media (min-width: 48rem) { .facts > div { grid-template-columns: 13rem minmax(0, 1fr); } }
 .warn { background: #1c0d0d; border: 1px solid var(--danger); border-radius: 8px; padding: 1rem 1.25rem; margin: 1.5rem 0; }
-.warn p { margin: 0; }
+.warn p { margin: 0; max-width: 84ch; }
 .warn strong { color: var(--danger-text); }
 
 /* example conversation */
@@ -117,9 +117,35 @@ dl { margin: 0; }
 .card .btns { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .7rem; }
 .card .btns span { background: #333; border-radius: 5px; padding: .3rem .75rem; font-size: .875rem; }
 
-footer { border-top: 1px solid var(--line); padding-block: 2rem 3rem; color: var(--muted); font-size: .9375rem; }
-footer .wrap { display: flex; flex-wrap: wrap; gap: .5rem 2rem; justify-content: space-between; }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 .facts.one > div { grid-template-columns: minmax(0, 1fr); }
 .code[data-copy] figcaption { padding-right: 5rem; }
 @media (max-width: 40rem) { .map tr:not(.group) > td:last-child::before { content: "On main: "; color: var(--muted); } }
+
+.links { display: flex; gap: 1.25rem; font-size: .9375rem; }
+.links a, footer a { color: var(--silver); text-decoration-color: #4a4a4a; }
+.links a:hover, footer a:hover { color: #fff; text-decoration-color: currentColor; }
+
+/* small finish */
+::selection { background: var(--accent); color: #fff; }
+a, .btn, .copy, .branches a, .branches a::after { transition: color .15s, background-color .15s, border-color .15s; }
+.code pre { scrollbar-width: thin; scrollbar-color: #3a3a3a transparent; }
+.cmds tbody tr:not(.group):hover { background: var(--panel); }
+.facts > div:last-child { border-bottom: 0; }
+.filter input[type=search]:hover { border-color: #5a5a5a; }
+main > section:last-child { padding-bottom: clamp(3.5rem, 8vw, 6rem); }
+
+footer { background: var(--panel); border-top: 1px solid var(--line); padding-block: 3rem 3.5rem; color: var(--muted); font-size: .9375rem; }
+footer .wrap { display: grid; gap: 2.25rem 2.5rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+footer .about, footer nav:last-child { grid-column: 1 / -1; }
+footer p { margin-bottom: .5rem; }
+footer b, footer h2 { color: var(--text); }
+footer h2 { font-size: .9375rem; line-height: 1.6; letter-spacing: 0; margin-bottom: .6rem; }
+footer ul { list-style: none; margin: 0; padding: 0; }
+footer li { padding-block: .22rem; }
+@media (min-width: 60rem) {
+  footer .wrap { grid-template-columns: 1.5fr 1fr 1fr 1.7fr; }
+  footer .about, footer nav:last-child { grid-column: auto; }
+}
+@media (max-width: 30rem) { .brand img { display: none; } .links { gap: .9rem; } }
+@media (prefers-reduced-motion: reduce) { *, *::after { transition: none !important; } }
