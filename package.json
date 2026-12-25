@@ -1,7 +1,7 @@
 {
   "name": "agent-bot",
-  "version": "0.3.0",
-  "description": "Discord-based agent harness: Claude sessions by DM, interactive cards, rootless sandboxes, host CLI",
+  "version": "0.4.0",
+  "description": "Discord-based agent harness: Claude and web AI sessions, groups and permissions, gVisor sandboxes for guests, host CLI",
   "main": "main.js",
   "license": "MIT",
   "private": true,
@@ -14,7 +14,8 @@
   "scripts": {
     "start": "node main.js",
     "docs:build": "node scripts/gen-docs.js",
-    "test": "node --test --test-timeout=120000 test/*.test.js"
+    "test": "node --test --test-timeout=120000 test/*.test.js",
+    "smoke": "node scripts/smoke-guest.js"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.358",
