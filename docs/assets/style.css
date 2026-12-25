@@ -25,7 +25,7 @@ a:hover { color: var(--text); }
 .brand { color: var(--text); font-weight: 700; text-decoration: none; letter-spacing: -.01em; }
 .branches { border-block: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; }
 .branches ul { list-style: none; margin: 0 auto; display: grid; grid-template-columns: repeat(3, 1fr); padding-block: 0; }
-.branches a { display: block; position: relative; padding: 1.7rem 1rem .8rem 0; color: var(--silver); text-decoration: none; }
+.branches a { display: block; position: relative; padding: 1.95rem 1rem .8rem 0; color: var(--silver); text-decoration: none; }
 .branches a::before { content: ""; position: absolute; top: 1.05rem; left: 0; right: 0; height: 2px; background: #3a3a3a; }
 .branches li:last-child a::before { right: auto; width: 11px; }
 .branches a::after { content: ""; position: absolute; top: calc(1.05rem - 5px); left: 0; width: 12px; height: 12px; border-radius: 50%; background: var(--panel); border: 2px solid #6a6a6a; }
@@ -60,7 +60,7 @@ code, pre, kbd { font-family: var(--mono); font-size: .875em; font-variant-ligat
 .code pre { margin: 0; padding: 1rem; overflow-x: auto; line-height: 1.65; font-size: .875rem; }
 .code pre code { font-size: inherit; }
 .code i { font-style: normal; color: var(--muted); }
-.copy { position: absolute; top: .4rem; right: .4rem; font: .8125rem/1 var(--mono); color: var(--silver); background: var(--raised); border: 1px solid var(--line); border-radius: 5px; padding: .45rem .6rem; cursor: pointer; }
+.copy { position: absolute; top: .3rem; right: .35rem; font: .8125rem/1 var(--mono); color: var(--silver); background: var(--raised); border: 1px solid var(--line); border-radius: 5px; padding: .4rem .6rem; cursor: pointer; }
 .copy:hover { color: #fff; border-color: #4a4a4a; }
 
 .actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.5rem; }
