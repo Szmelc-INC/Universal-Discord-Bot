@@ -1,0 +1,10 @@
+#!/bin/bash
+# First process in the container: bridges 127.0.0.1:3128 to the egress proxy when
+# the box has one, then runs the command and passes its exit code on.
+mkdir -p "$HOME" 2>/dev/null
+if [[ -S /run/egress/proxy.sock ]]; then
+  socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr,max-children=64 UNIX-CONNECT:/run/egress/proxy.sock </dev/null >/dev/null 2>&1 &
+  for _ in {1..200}; do (: </dev/tcp/127.0.0.1/3128) 2>/dev/null && break; sleep 0.01; done
+fi
+"$@"
+exit $?
