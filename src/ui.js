@@ -92,7 +92,10 @@ const bytes = n => (n === null ? '? B' : n < 1024 ? `${n} B` : n < 1 << 20 ? `${
 const tokens = n => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(2)}M`);
 const ago = iso => `<t:${Math.floor(Date.parse(iso) / 1000)}:R>`;
 
+// Pick server members; the ids arrive in i.values.
+const userSelect = (id, placeholder, extra = {}) => ({ type: 1, components: [{ type: 5, custom_id: id, placeholder: clip(placeholder, 150), ...extra }] });
+
 module.exports = {
   V2, EPHEMERAL, TEXT_BUDGET, clip, oneLine, code, fence, plain, text, small, sep, row, button, link, option, select, section, thumb, gallery, file,
-  container, card, show, field, input, pick, upload, modal, splitMarkdown, lang, desc, duration, bytes, tokens, ago,
+  container, card, show, field, input, pick, upload, modal, splitMarkdown, lang, desc, duration, bytes, tokens, ago, userSelect,
 };
