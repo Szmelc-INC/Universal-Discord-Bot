@@ -9,6 +9,7 @@
 Description=agent-bot: Discord agent harness (sessions, sandboxes, control socket)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -19,6 +20,9 @@ Environment=AGENTBOT_SYSTEMD=1
 Restart=on-failure
 RestartForceExitStatus=75
 RestartSec=3
+# Crashing it again and again only makes it come back more slowly, never stay away.
+RestartSteps=6
+RestartMaxDelaySec=60
 NoNewPrivileges=yes
 # No PrivateTmp/PrivateUsers/ProtectHome here: in a user unit they put the bot in
 # its own user namespace, where it can neither verify nor join a sandbox.

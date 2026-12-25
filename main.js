@@ -8,6 +8,11 @@ const { loadConfig } = require('./src/config');
 const { loadEnv } = require('./src/env');
 const { readToken } = require('./src/token');
 const { App } = require('./src/app');
+const { logLine } = require('./src/discord-util');
+
+// Many people talk to this process. A promise nobody waited for is a bug to read
+// about in the log, not a way to switch the bots off for everybody.
+process.on('unhandledRejection', e => console.error(logLine(new Date().toISOString(), '[app] unhandled rejection:', e?.stack || e)));
 
 async function main() {
   const config = loadConfig();

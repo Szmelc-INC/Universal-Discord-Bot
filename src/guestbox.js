@@ -508,10 +508,12 @@ exec /usr/bin/env -i PATH=/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/run XDG_DATA_HOME=
       const child = spawn('/usr/bin/systemd-run', [...this._unitArgs(id, what, slice(id), '-p', 'NoNewPrivileges=yes', '-p', `RuntimeMaxSec=${HOST_HOURS * 3600}`), '--pipe', '--wait', '--', ...this._hostArgs(id, argv)], { stdio: ['pipe', 'pipe', 'pipe'] });
       let buf = '';
       let stderr = '';
+      const line = x => { try { onLine?.(x); } catch (e) { this.log(`[guest] ${id}: ${e.message}`); } }; // thrown here it would end the bot
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', d => {
         buf += d;
-        for (let nl; (nl = buf.indexOf('\n')) >= 0; buf = buf.slice(nl + 1)) onLine?.(buf.slice(0, nl));
+        for (let nl; (nl = buf.indexOf('\n')) >= 0; buf = buf.slice(nl + 1)) line(buf.slice(0, nl));
+        if (buf.length > MAX_RAW * 2) { buf = ''; stop('line'); } // one line without an end
       });
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', d => { stderr = (stderr + d).slice(-4000); });
@@ -527,7 +529,7 @@ exec /usr/bin/env -i PATH=/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/run XDG_DATA_HOME=
       if (signal?.aborted) onAbort(); else signal?.addEventListener('abort', onAbort, { once: true });
       const done = () => { open = false; l.kills.delete(stop); signal?.removeEventListener('abort', onAbort); };
       child.once('error', e => { done(); reject(e); });
-      child.once('close', code => { done(); if (buf.trim()) onLine?.(buf); resolve({ code, stderr }); });
+      child.once('close', code => { done(); if (buf.trim()) line(buf); resolve({ code, stderr }); });
     });
   }
 
