@@ -14,6 +14,7 @@ const until = async (fn, ms = 3000) => { const end = Date.now() + ms; for (;;) {
 
 // Discord's documented limits, checked on every payload the tests produce.
 function check(payload) {
+  if (payload.content) { assert.ok(payload.content.length <= 2000 && !payload.components); return payload; }
   let n = 0;
   let chars = 0;
   const ids = new Set();
