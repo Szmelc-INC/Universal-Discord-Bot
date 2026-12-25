@@ -9,7 +9,7 @@
 const os = require('node:os');
 const { z } = require('zod');
 const { clip, oneLine } = require('./ui');
-const { isPublicIp, isLocalName } = require('./egress');
+const { isPublicIp, isLocalName, resolvePublic } = require('./egress');
 const net = require('node:net');
 
 const BUILTIN = ['AskUserQuestion', 'WebSearch', 'WebFetch'];
@@ -197,6 +197,8 @@ async function runAgent(run, { claudeBin, sdk, log = () => {} }) {
     }
     if (!BUILTIN.includes(name) && !OWN.test(name)) return deny(`${name} is not available here.`);
     if (name === 'WebFetch' && !webFetchAllowed(input.url)) return deny('Only public web addresses can be fetched.');
+    // The fetch happens on the host: a guest's address must not lead into our network by DNS either.
+    if (name === 'WebFetch' && run.guest && !await resolvePublic(new URL(input.url).hostname).then(() => true, () => false)) return deny('Only public web addresses can be fetched.');
     const verdict = run.policy(name);
     if (verdict === 'allow') return { behavior: 'allow', updatedInput: input };
     if (verdict === 'ask' && await run.approve(name, input)) return { behavior: 'allow', updatedInput: input };

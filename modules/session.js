@@ -38,7 +38,8 @@ function promptModal(ctx, actor, { id, title, full, sandbox }) {
 // channel), then starts the run as a reply to that.
 async function begin(i, ctx, { title, prompt, ...rest }) {
   const actor = ctx.actor(i);
-  ctx.harness.vet(actor, { ...rest, prompt }); // a refusal should not leave a card behind
+  ctx.harness.vet(actor, { ...rest, prompt });
+  ctx.harness.room(actor); // a refusal should not leave a card behind
   await i.reply(card([small(title), text(clip(actor.owner ? prompt : plain(prompt), 3500))], { color: ctx.settings.get('mutedColor', { bot: ctx.bot }) }));
   const msg = await i.fetchReply();
   return ctx.harness.submit({ actor, surface: await ctx.surface(i.channelId, actor), prompt, replyTo: msg.id, ...rest });
@@ -195,6 +196,7 @@ const actions = {
     if (!b) throw new Refusal(ctx.L('This button has expired.', 'Ten przycisk wygasł.'));
     const actor = ctx.actor(i);
     ctx.harness.vet(actor, { sessionId: id, prompt: b.reply });
+    ctx.harness.room(actor);
     const box = i.message.components[0].toJSON();
     box.components = [...box.components.filter(c => c.type !== 1), small(`▸ ${plain(b.label)}`)];
     await i.update({ flags: ui.V2, components: [box] });

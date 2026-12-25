@@ -134,13 +134,13 @@ class Harness {
   }
 
   // A box for a guest: a new one, or at the limit the one unused for longest.
-  guestBox(actor, name, { reuse = false } = {}) {
+  async guestBox(actor, name, { reuse = false } = {}) {
     const mine = this.sandboxes.list({ owner: actor.id });
     const busy = id => [...this.running.values()].some(r => r.s.sandboxId === id);
     const byAge = [...mine].sort((a, b) => busy(a.id) - busy(b.id) || a.lastUsedAt.localeCompare(b.lastUsedAt));
     const old = (reuse && mine.find(b => b.name === name)) || (mine.length >= actor.limits.boxes && byAge[0]);
     if (!old) return this.sandboxes.createGuest({ name, bot: actor.bot, owner: actor.id, profile: this.profile(actor) });
-    this.sandboxes.configure(old.id, this.profile(actor));
+    await this.sandboxes.configure(old.id, this.profile(actor));
     return old;
   }
 
@@ -173,24 +173,30 @@ class Harness {
     } else if (sandboxId) this.ownBox(actor, sandboxId);
   }
 
+  // Is there room for one more run of this guest? Without counting it, so that a
+  // panel can say no before it posts anything.
+  room(actor, direct = false) {
+    if (actor.owner) return;
+    const no = (en, pl) => this._no(actor.bot, en, pl);
+    const { limits } = actor;
+    const mine = [...this.tickets].filter(t => t.id === actor.id).length;
+    const places = this.settings.get('guestConcurrent');
+    if (direct ? mine >= limits.concurrent || this._guestsRunning() >= places : mine >= limits.concurrent + WAITING_EACH || this.tickets.size >= places + WAITING_ALL) {
+      no('Too many runs at once. Wait for one to finish.', 'Za dużo przebiegów naraz. Poczekaj, aż któryś się skończy.');
+    }
+    this.guestStarts = this.guestStarts.filter(t => t > Date.now() - HOUR);
+    if (this.guestStarts.length >= this.settings.get('guestRunsPerHour')) no('All guests together have used up this hour. Try again later.', 'Goście łącznie wykorzystali tę godzinę. Spróbuj później.');
+    const used = this.access.usage?.(actor.id) || {};
+    if (['runsPerHour', 'runsPerDay'].some(k => used[k] >= limits[k])) no('Your runs are used up. /me shows your limits.', 'Twoje przebiegi się skończyły. /me pokazuje limity.');
+  }
+
   // Counts a run of a guest and holds a place for it until the ticket is torn up.
   _admit(actor, direct = false) {
     if (actor.owner) return null;
-    const no = (en, pl) => this._no(actor.bot, en, pl);
-    const mine = [...this.tickets].filter(t => t.id === actor.id).length;
-    const room = this.settings.get('guestConcurrent');
-    if (direct ? mine >= actor.limits.concurrent || this._guestsRunning() >= room : mine >= actor.limits.concurrent + WAITING_EACH || this.tickets.size >= room + WAITING_ALL) {
-      no('Too many runs at once. Wait for one to finish.', 'Za dużo przebiegów naraz. Poczekaj, aż któryś się skończy.');
-    }
-    const now = Date.now();
-    this.guestStarts = this.guestStarts.filter(t => t > now - HOUR);
-    if (this.guestStarts.length >= this.settings.get('guestRunsPerHour')) no('All guests together have used up this hour. Try again later.', 'Goście łącznie wykorzystali tę godzinę. Spróbuj później.');
+    this.room(actor, direct);
     const r = this.access.take(actor);
-    if (r?.ok !== true) {
-      const at = r?.retryAt ? `<t:${Math.ceil(new Date(r.retryAt).getTime() / 1000)}:R>` : null;
-      no(`Your runs are used up.${at ? ` Next one ${at}.` : ''}`, `Twoje przebiegi się skończyły.${at ? ` Następny ${at}.` : ''}`);
-    }
-    this.guestStarts.push(now);
+    if (r?.ok !== true) this._no(actor.bot, 'Your runs are used up. /me shows your limits.', 'Twoje przebiegi się skończyły. /me pokazuje limity.');
+    this.guestStarts.push(Date.now());
     const ticket = { id: actor.id, direct, ctl: new AbortController() };
     this.tickets.add(ticket);
     return ticket;
@@ -303,7 +309,7 @@ class Harness {
     if (!actor.can('run')) this._no(actor.bot, 'You cannot run code here.', 'Nie możesz tu uruchamiać kodu.');
     const ticket = this._admit(actor, true);
     try {
-      this.sandboxes.configure(id, this.profile(actor));
+      await this.sandboxes.configure(id, this.profile(actor));
       return await this.sandboxes.exec(id, { ...opts, timeoutSec: actor.limits.execTimeoutSec, signal: signal ? AbortSignal.any([signal, ticket.ctl.signal]) : ticket.ctl.signal });
     } finally { this.tickets.delete(ticket); this._pump(); }
   }
@@ -397,13 +403,13 @@ class Harness {
   }
 
   // A run may have waited in line for a while: ask again who this is and what they may do.
-  _recheck(run) {
+  async _recheck(run) {
     const { s, turn } = run;
     run.actor = this._fresh(run.actor);
     this.vet(run.actor, { prompt: turn.user, sessionId: s.id });
     if (turn.files && !run.actor.can('files')) this._no(s.bot, 'You cannot attach files.', 'Nie możesz dołączać plików.');
     run.model = this._model(run.actor, s);
-    this.sandboxes.configure(s.sandboxId, this.profile(run.actor));
+    await this.sandboxes.configure(s.sandboxId, this.profile(run.actor));
   }
 
   _mode(s) {
@@ -421,7 +427,7 @@ class Harness {
   async _execute(run) {
     const { s, turn } = run;
     const L = this.L(s.bot);
-    if (run.guest) this._recheck(run);
+    if (run.guest) await this._recheck(run);
     const engine = engineOf(run.model);
     turn.engine = engine;
     const sealed = this._sealed(s);

@@ -65,7 +65,7 @@ class App {
     const { Boxes } = require('./boxes');
     return new Boxes({
       root: this.config.sandbox.root || paths.sandboxesDir(), runRoot: path.join(path.dirname(this.socketPath), 'sbx'),
-      settings: this.settings, mounts: this.config.sandbox.mounts, log,
+      settings: this.settings, mounts: this.config.sandbox.mounts, socketPath: this.socketPath, log,
     });
   }
 

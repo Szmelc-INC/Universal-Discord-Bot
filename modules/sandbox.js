@@ -69,6 +69,7 @@ async function runCode(i, ctx, { id, lang, src }) {
   const actor = ctx.actor(i);
   if (!Object.hasOwn(LANGS, lang)) throw new Error('unknown language');
   if (!actor.owner && src.length > actor.limits.promptChars) throw new Refusal(`${ctx.L('Too long. Your limit', 'Za długie. Twój limit')}: ${actor.limits.promptChars}`);
+  harness.room(actor, true);
   const box = id !== '-' ? own(i, ctx, id) : actor.owner ? sandboxes.scratch() : await harness.guestBox(actor, 'scratch', { reuse: true });
   const r = { id: box.id, lang, src, ctl: new AbortController() };
   const key = remember(runs, actor, r);
@@ -245,6 +246,7 @@ function create(ctx, actor) {
 async function startSession(i, ctx, id, prompt, quoted) {
   const actor = ctx.actor(i);
   ctx.harness.vet(actor, { sandboxId: id, prompt });
+  ctx.harness.room(actor);
   await i.reply(card([small(`${ctx.L('New session', 'Nowa sesja')} · sandbox ${code(id)}`), text(clip(actor.owner ? prompt : plain(prompt), 3500))], { color: ctx.settings.get('mutedColor', { bot: ctx.bot }) }));
   const msg = await i.fetchReply();
   await ctx.harness.submit({ actor, surface: await ctx.surface(i.channelId, actor), prompt, quoted: quoted && { text: quoted, from: actor }, sandboxId: id, replyTo: msg.id });

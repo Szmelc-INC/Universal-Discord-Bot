@@ -16,6 +16,7 @@ const AGENTS = '1583439771043106838';
 const MATE = '223456789012345678';
 const MATE2 = '223456789012345679';
 const ANNA = '323456789012345678'; // everyone
+const ANNA2 = '323456789012345680';
 const BOB = '323456789012345679';
 const CHAN = '1510884964382806200';
 const THREAD = '1510884964382806201';
@@ -272,7 +273,7 @@ test('queues: guests wait for guests, never the owner; quotas and bounds hold', 
   assert.ok(app.sandboxes.calls.some(c => c[0] === 'stop'));
 
   // personal quota (4 per hour are gone), then the common one
-  await assert.rejects(go(ANNA), /used up.*<t:\d+:R>/);
+  await assert.rejects(go(ANNA), /Your runs are used up/);
   app.settings.set('guestRunsPerHour', 6);
   await assert.rejects(go(MATE), /All guests together/);
   h.stop(owner, second.s.id);
@@ -320,6 +321,8 @@ test('questions are answered by the one who was asked, or the owner', async () =
 test('/run and boxes of guests', async () => {
   const { app, act, said, as } = await start();
   const run = (who, code = 'echo hi', extra = {}) => act('agents', who, undefined, { commandName: 'run', options: { data: [], getString: k => (k === 'code' ? code : null), getAttachment: () => null }, ...extra });
+  app.access.setGroup(ANNA2, 'szmelc', 'test');
+  app.access.setLimit(`user:${ANNA2}`, 'runsPerHour', 0, 'test');
   const i = await run(MATE);
   assert.match(said(i), /### OK/);
   const [, box, o] = app.sandboxes.calls.find(c => c[0] === 'exec');
@@ -328,6 +331,9 @@ test('/run and boxes of guests', async () => {
   assert.equal(o.timeoutSec, 120);
   assert.equal(app.access.usage(MATE).runsPerHour, 1, 'counts like a run');
   await run(MATE);
+  const none = await run(ANNA2);
+  assert.equal(none.calls.length, 1, 'no card when the quota is gone');
+  assert.match(said(none), /used up/);
   assert.equal(app.sandboxes.list({ owner: MATE }).length, 1, 'one scratch box each');
   const again = buttonId(i.calls.at(-1)[1], /^sandbox:again:/);
   assert.match(said(await act('agents', MATE2, again)), /too old/, 'panels belong to who opened them');

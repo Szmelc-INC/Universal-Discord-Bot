@@ -5,7 +5,6 @@ const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 module.exports = {
   name: 'reload',
   description: 'Hot-reload modules without restarting the bot',
-  ownerOnly: true,
   data: new SlashCommandBuilder()
     .setName('reload')
     .setDescription('Hot-reload bot modules (owner only)')

@@ -68,7 +68,7 @@ function makeBoxes({ root, runRoot, settings }) {
   const guest = {
     meta: id => structuredClone(need(id)), has: id => items.has(id), host: () => null, work: id => `${root}/${id}/work`, dir: id => `${root}/${id}`, inbox: id => `${root}/${id}/inbox`,
     inside: () => ({ work: '/work', inbox: '/inbox' }), runner: id => ['/usr/bin/agentbot', 'guest-exec', id],
-    configure(id, profile) { need(id).profile = profile; calls.push(['configure', id, profile]); },
+    async configure(id, profile) { need(id).profile = profile; calls.push(['configure', id, profile]); },
     addInbox: (id, name) => `${root}/${id}/inbox/${path.basename(String(name)).replace(/[^\w.-]/g, '_')}`,
     exec: async (id, o) => { calls.push(['exec', id, o]); return { code: 0, output: 'out', ms: 1 }; },
     tree: async () => [], size: async () => 0, jobs: async () => [{ name: 'web', command: 'x', active: true }], jobLogs: async () => 'log', stopJob: async id => { calls.push(['stopJob', id]); },
