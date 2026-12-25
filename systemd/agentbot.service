@@ -1,11 +1,12 @@
-# systemd USER unit for agent-bot. Shipped, NOT enabled.
-# Install (needs Sernik's OK):
+# systemd USER unit for agent-bot.
 #   ln -s "$PWD/systemd/agentbot.service" ~/.config/systemd/user/agentbot.service
 #   systemctl --user daemon-reload && systemctl --user enable --now agentbot.service
-# The token comes from the session keyring (secret-tool), so the keyring must
-# be unlocked in the user session the unit runs in.
+# Tokens come from .env (0600, gitignored) or, for a missing line, from the
+# session keyring, which then has to be unlocked.
+# Sandboxes are separate transient units (agentbot-<id>.slice), so background
+# jobs in them survive a restart of the bot.
 [Unit]
-Description=agent-bot: agent-native Discord bot (local control socket)
+Description=agent-bot: Discord agent harness (sessions, sandboxes, control socket)
 After=network-online.target
 Wants=network-online.target
 
@@ -19,7 +20,8 @@ Restart=on-failure
 RestartForceExitStatus=75
 RestartSec=3
 NoNewPrivileges=yes
-PrivateTmp=yes
+# No PrivateTmp/PrivateUsers/ProtectHome here: in a user unit they put the bot in
+# its own user namespace, where it can neither verify nor join a sandbox.
 
 [Install]
 WantedBy=default.target

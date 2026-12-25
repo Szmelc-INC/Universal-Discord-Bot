@@ -10,6 +10,7 @@ const newer = (a, b) => (b ? BigInt(a) > BigInt(b) : true); // snowflake compare
 function matches(entry, f) {
   if (f.after && !newer(entry.id, f.after)) return false;
   if (f.channelId && entry.channelId !== f.channelId) return false;
+  if (f.bot && entry.bot && entry.bot !== f.bot) return false;
   if (f.authorIds && !f.authorIds.includes(entry.author?.id)) return false;
   if (f.kinds && !f.kinds.includes(entry.kind)) return false;
   return true;
@@ -39,9 +40,13 @@ class Inbox {
     fs.appendFileSync(this.file, JSON.stringify(e) + '\n', { mode: 0o600 });
     this.ring.push(e);
     if (this.ring.length > this.max) this.ring.splice(0, this.ring.length - this.max);
+    // Tells the core that a host-side `wait-reply` took this message, so it is
+    // an answer to that agent and must not start a session of its own.
+    let taken = false;
     for (const w of [...this.waiters]) {
-      if (matches(e, w.filter)) w.resolve(e);
+      if (matches(e, w.filter)) { taken = true; w.resolve(e); }
     }
+    this.lastTaken = taken ? e.id : null;
     return e;
   }
 

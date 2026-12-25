@@ -2,6 +2,7 @@ node_modules/
 docs/generated/
 .env
 .env.*
+!.env.example
 *.log
 .DS_Store
 *.swp

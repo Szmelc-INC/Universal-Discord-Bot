@@ -36,7 +36,12 @@ module.exports = {
 };
 ```
 
+`data`/`commands` may be builders or plain API JSON. Helpers for Components V2 cards, modals and localized descriptions
+are in `src/ui.js`; `ctx.L('English', 'Polski')` picks the interface language.
+
 `ctx` gives the module the following:
+- `bot` (name of the bot this instance runs in; every bot loads its own copy), `L`, `surface(channelId)`;
+- `app`, `harness`, `sessions`, `sandboxes`, `settings` (shared by all bots);
 - `name`, `client` (getter), `config`, `policy`, `inbox`, `log(...)`, `dataDir`;
 - `core`:
   - `send`, `read`, `react`, `thread`, `resolveTarget`;
@@ -46,27 +51,32 @@ module.exports = {
 Rules:
 - **Never** call `client.on()` directly. Export `events` so reloads cannot leak listeners.
 - Send only through `ctx.core`. It enforces the guild and user allowlist.
-- Never eval or shell-execute anything that came from Discord.
+- Never eval or shell-execute anything that came from Discord on the host. Run it with `ctx.sandboxes.exec()`.
+- Never open a file inside a sandbox's working directory directly. Use `ctx.sandboxes.readFile()` and friends.
 
 Reload is transactional:
 1. The new file is required and validated first.
 2. If that fails, or if `init()` throws, the previous version stays active.
-3. Slash commands are re-synced (as a guild-scoped bulk overwrite) only when their JSON changed.
+3. Slash commands are re-synced (bulk overwrite: allowlisted guilds, and DM-only global commands) only when their JSON changed.
 
 ## Shipped modules
 
 | Module | Slash command | Ops | Purpose |
 |---|---|---|---|
 | `reload` | `/reload [module]` | none | Hot-reload modules (owner only). |
-| `help` | `/help` | `list` | List modules, commands and ops. |
+| `help` | `/help [topic]` | `list` | Guide; the command list is generated from the loaded modules. |
+| `session` | `/new`, `/sessions`, `/stop` | none | DMs, replies and mentions into agent sessions; all session buttons. |
+| `sandbox` | `/run`, `/sandbox` | none | Code runner, file browser, jobs, network mode. |
+| `config` | `/config [key] [value] [scope]` | none | Runtime settings. |
+| `status` | `/status` | none | Bots, runs, sandboxes, Claude usage. |
 | `docs` | `/docs query [kind]` | `search` | Offline docs: discord.js JSDoc, @discordjs/builders, the Discord REST route list (discord-api-types). |
 | `manage` | `/manage guilds\|channels\|roles\|perms\|create-channel\|create-thread\|embed` | `guilds`, `channels`, `roles`, `perms`, `createChannel`, `createThread`, `embed` | Management basics. All writes are limited to allowlisted guilds. |
 | `sztab` | `/sztab ls\|show\|add` | `ls`, `show`, `add` | SZTAB bridge stub (`sz` via `execFile`, validated argv, no secrets). |
 
 Dropped from upstream:
 - fun and media modules: joke, tictactoe, music, yt, image, audio, rng, quote, incwel-69, shredder, crypto, anon, rich_presence;
-- `shell`, `ollama`, `export`, `responses`, `reaction`, `role_manager`, `info`, `ping`, `webhooks`;
-- `settings` (it could edit the allowlist from Discord);
+- `shell` (replaced by `/run`, which is sandboxed), `ollama`, `export`, `responses`, `reaction`, `role_manager`, `info`, `ping`, `webhooks`;
+- `settings` (it could edit the allowlist from Discord; `/config` cannot);
 - `file_upload` (arbitrary host file path from Discord);
 - `dm` and `dms` (replaced by `agentbot send dm` and the inbox);
 - `module-manager` (replaced by `agentbot modules` / `reload`).

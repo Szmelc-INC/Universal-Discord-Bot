@@ -1,26 +1,22 @@
 'use strict';
-// Bot core: Discord client wiring, the allowlist guard at both edges, the
-// inbox, hot-reloadable modules and the local control socket.
+// One Discord bot: client wiring, the allowlist guard at both edges and its
+// own set of hot-reloadable modules. Everything shared between bots (sessions,
+// sandboxes, settings, inbox, control socket) belongs to src/app.js.
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
 const {
-  Client, GatewayIntentBits, Partials, Events, REST, Routes, ChannelType, MessageFlags, EmbedBuilder,
+  Client, GatewayIntentBits, Partials, Events, REST, Routes, ChannelType, MessageFlags, EmbedBuilder, InteractionContextType,
 } = require('discord.js');
 
 const paths = require('./paths');
 const { createPolicy, PolicyError } = require('./policy');
 const { Inbox } = require('./inbox');
 const { ModuleLoader } = require('./loader');
-const ipc = require('./ipc');
 const { splitText, serializeMessage, sinceToSnowflake } = require('./discord-util');
 const { SNOWFLAKE } = require('./config');
+const { lang } = require('./ui');
 
 const MAX_FILE = 10 * 1024 * 1024;
-const EXIT_RESTART = 75; // systemd unit: RestartForceExitStatus=75
-const UNDER_SYSTEMD = () => process.env.AGENTBOT_SYSTEMD === '1'; // set by systemd/agentbot.service
-
-function log(...a) { console.log(new Date().toISOString(), ...a); }
 
 function makeClient(messageContent) {
   const intents = [
@@ -42,7 +38,7 @@ function makeClient(messageContent) {
 
 // Log in; if the privileged MessageContent intent is not enabled for the app
 // (close code 4014), fall back to a client without it and report that.
-async function login(token, wantContent) {
+async function login(token, wantContent, log) {
   const attempt = messageContent => new Promise((resolve, reject) => {
     const client = makeClient(messageContent);
     const timer = setTimeout(() => { client.destroy(); reject(new Error('login timed out')); }, 60000);
@@ -62,11 +58,15 @@ async function login(token, wantContent) {
 }
 
 class Bot {
-  constructor({ config, token, socketPath = paths.socketPath() }) {
+  // cfg: one entry of config.bots; shared: { inbox, settings, sessions, sandboxes, harness, app }
+  constructor({ config, bot: cfg = config.bots[0], token, shared = {} }) {
     this.config = config;
+    this.cfg = cfg;
+    this.name = cfg.name;
+    this.log = (...a) => console.log(new Date().toISOString(), `[${cfg.name}]`, ...a);
+    const log = this.log;
     this.policy = createPolicy(config);
-    this.inbox = new Inbox(paths.inboxFile(), { backlog: config.inbox.backlog });
-    this.socketPath = socketPath;
+    this.inbox = shared.inbox || new Inbox(paths.inboxFile(), { backlog: config.inbox.backlog });
     this.startedAt = Date.now();
     this.lastSentId = null;
     this.commandsHash = null;
@@ -75,15 +75,19 @@ class Bot {
     const self = this;
     this.loader = new ModuleLoader({
       dir: paths.MODULES_DIR,
-      disabled: config.modules.disabled,
+      disabled: [...config.modules.disabled, ...cfg.modules.disabled],
       log,
       makeCtx: name => ({
         name,
+        bot: this.name,
         core: this.api(),
+        ...shared,
+        get L() { return lang(shared.settings?.get('locale', { bot: self.name })); },
         config: this.config,
         policy: this.policy,
         inbox: this.inbox,
         log: (...a) => log(`[${name}]`, ...a),
+        surface: channelId => this.surface(channelId),
         dataDir: path.join(paths.stateDir(), 'modules', name),
         get client() { return self.client; },
       }),
@@ -93,7 +97,8 @@ class Bot {
   // ---- startup / shutdown -------------------------------------------------
 
   async start() {
-    const { client, messageContent } = await login(this._token, this.config.intents.messageContent);
+    const { log } = this;
+    const { client, messageContent } = await login(this._token, this.config.intents.messageContent, this.log);
     this.client = client;
     this.messageContent = messageContent;
     log(`[bot] logged in as ${client.user.tag} (${client.user.id})`);
@@ -105,33 +110,25 @@ class Bot {
     for (const r of results.filter(r => !r.ok)) log(`[bot] module ${r.name} failed: ${r.error}`);
     await this.syncCommands(true).catch(e => log(`[bot] command sync failed: ${e.message}`));
     await this.loader.dispatch('ready');
-    this.ipc = await ipc.createServer(this.socketPath, (op, args, meta) => this.handle(op, args, meta), { log });
-    log(`[bot] control socket ${this.socketPath}`);
-    fs.mkdirSync(paths.stateDir(), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(paths.pidFile(), String(process.pid));
   }
 
-  async shutdown(code = 0) {
-    if (this._stopping) return;
-    this._stopping = true;
-    log(`[bot] shutting down (code ${code})`);
-    try { await this.ipc?.close(); } catch {}
+  async shutdown() {
     for (const name of [...this.loader.modules.keys()]) await this.loader.unload(name).catch(() => {});
     try { await this.client?.destroy(); } catch {}
-    try { if (fs.readFileSync(paths.pidFile(), 'utf8').trim() === String(process.pid)) fs.unlinkSync(paths.pidFile()); } catch {}
-    return code;
   }
 
   // ---- inbound ------------------------------------------------------------
 
   wire() {
+    const { log } = this;
     const c = this.client;
     c.on(Events.MessageCreate, async m => {
       if (m.author?.id === c.user.id) return;
       if (!this.policy.acceptMessage({ authorId: m.author?.id, authorBot: m.author?.bot, guildId: m.guildId })) return;
       const entry = serializeMessage(m, c.user.id);
       if (!entry.mentionsBot && entry.replyTo && this.lastSentIds?.has(entry.replyTo)) entry.mentionsBot = true;
-      this.inbox.append(entry);
+      this.inbox.append({ ...entry, bot: this.name });
+      if (this.inbox.lastTaken === entry.id) { await m.react('📨').catch(() => {}); return; }
       await this.loader.dispatch('messageCreate', m);
     });
     c.on(Events.MessageReactionAdd, async (reaction, user) => {
@@ -139,7 +136,7 @@ class Bot {
       const msg = reaction.message;
       if (!this.policy.acceptMessage({ authorId: user.id, authorBot: user.bot, guildId: msg.guildId })) return;
       this.inbox.append({
-        id: msg.id, kind: 'reaction', guildId: msg.guildId ?? null, channelId: msg.channelId,
+        id: msg.id, bot: this.name, kind: 'reaction', guildId: msg.guildId ?? null, channelId: msg.channelId,
         author: { id: user.id, name: user.username, bot: !!user.bot },
         content: reaction.emoji.toString(), replyTo: msg.id,
       });
@@ -161,34 +158,39 @@ class Bot {
       const found = this.loader.findCommand(i.commandName);
       if (!found) return i.reply({ content: 'Unknown command (module not loaded).', flags: MessageFlags.Ephemeral });
       this.inbox.append({
-        id: i.id, kind: 'command', guildId: i.guildId ?? null, channelId: i.channelId,
+        id: i.id, bot: this.name, kind: 'command', guildId: i.guildId ?? null, channelId: i.channelId,
         author: { id: i.user.id, name: i.user.username, bot: false },
         content: `/${i.commandName} ${formatOptions(i.options.data)}`.trim(),
       });
       if (found.mod.ownerOnly !== false && !this.policy.isOwner(i.user.id)) {
         return i.reply({ content: 'Owner only.', flags: MessageFlags.Ephemeral });
       }
-      try {
-        await found.mod.execute(i, found.ctx);
-      } catch (e) {
-        log(`[bot] /${i.commandName} failed: ${e.message}`);
-        const msg = { content: `Error: ${e.message}`.slice(0, 1900), flags: MessageFlags.Ephemeral };
-        if (i.deferred || i.replied) await i.followUp(msg).catch(() => {});
-        else await i.reply(msg).catch(() => {});
-      }
-      return;
+      return this.guarded(i, `/${i.commandName}`, () => found.mod.execute(i, found.ctx));
     }
     if ((i.isMessageComponent?.() || i.isModalSubmit?.()) && i.customId) {
       // customId convention: "<module>:<action>[:payload]"
       const entry = this.loader.get(i.customId.split(':')[0]);
       if (!entry?.mod.components) return;
       if (entry.mod.ownerOnly !== false && !this.policy.isOwner(i.user.id)) return;
-      await entry.mod.components(i, entry.ctx);
+      await this.guarded(i, i.customId, () => entry.mod.components(i, entry.ctx));
     }
   }
 
-  // Guild-scoped bulk overwrite on allowlisted guilds only; never global
-  // commands (those would show up on every server the app is in).
+  // Runs a handler; a failure becomes an ephemeral message instead of
+  // Discord's silent "interaction failed".
+  async guarded(i, what, fn) {
+    try { await fn(); }
+    catch (e) {
+      this.log(`[bot] ${what} failed: ${e.message}`);
+      const msg = { content: `Error: ${e.message}`.slice(0, 1900), flags: MessageFlags.Ephemeral };
+      if (i.deferred || i.replied) await i.followUp(msg).catch(() => {});
+      else await i.reply(msg).catch(() => {});
+    }
+  }
+
+  // Guild-scoped bulk overwrite on allowlisted guilds, plus the same set for
+  // DMs. DM commands have to be global, so they are pinned to the bot-DM
+  // context: they never show up on any server the app is in.
   async syncCommands(force = false) {
     const body = this.loader.commandsJSON();
     const hash = JSON.stringify(body);
@@ -198,11 +200,12 @@ class Bot {
     const synced = [];
     for (const gid of this.policy.allowedGuilds) {
       if (!this.client.guilds.cache.has(gid)) continue;
-      await rest.put(Routes.applicationGuildCommands(appId, gid), { body });
+      await rest.put(Routes.applicationGuildCommands(appId, gid), { body: body.map(c => ({ ...c, contexts: undefined })) });
       synced.push(gid);
     }
+    await rest.put(Routes.applicationCommands(appId), { body: body.map(c => ({ ...c, contexts: [InteractionContextType.BotDM], integration_types: [0] })) });
     this.commandsHash = hash;
-    log(`[bot] synced ${body.length} slash commands to ${synced.length} guild(s)`);
+    this.log(`[bot] synced ${body.length} slash commands to ${synced.length} guild(s) and DMs`);
     return { changed: true, count: body.length, guilds: synced };
   }
 
@@ -268,6 +271,24 @@ class Bot {
     return { channelId: channel.id, ids, lastId: this.lastSentId };
   }
 
+  // Output side of the harness: one channel, checked against the policy once.
+  async surface(channelId) {
+    const channel = await this.resolveTarget(channelId || 'dm');
+    return {
+      bot: this.name,
+      channelId: channel.id,
+      post: async (payload, { replyTo, ping = false } = {}) => {
+        const msg = await channel.send({
+          ...payload,
+          allowedMentions: { parse: [], repliedUser: ping },
+          ...(replyTo && { reply: { messageReference: replyTo, failIfNotExists: false } }),
+        });
+        return msg.id;
+      },
+      edit: (id, payload) => channel.messages.edit(id, payload),
+    };
+  }
+
   async read({ target, since, limit = 20 }) {
     const channel = await this.resolveTarget(target);
     const opts = { limit: Math.min(Math.max(Number(limit) || 20, 1), 100) };
@@ -287,6 +308,7 @@ class Bot {
       // only messages from now on (never an old backlog entry).
       after: sinceToSnowflake(after) || this.lastSentId || sinceToSnowflake(new Date().toISOString()),
       channelId,
+      bot: this.name,
       authorIds: all ? this.config.allowedUsers : [this.policy.ownerId],
       kinds: ['dm', 'guild', 'reaction', 'command'],
     };
@@ -320,14 +342,13 @@ class Bot {
     const c = this.client;
     return {
       bot: { tag: c.user.tag, id: c.user.id },
+      name: this.name,
       pid: process.pid,
       uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
       wsPingMs: c.ws.ping,
       messageContentIntent: this.messageContent,
-      systemd: !!UNDER_SYSTEMD(),
       guilds: [...c.guilds.cache.values()].map(g => ({ id: g.id, name: g.name, allowed: this.policy.isAllowedGuild(g.id) })),
       owner: this.policy.ownerId,
-      socket: this.socketPath,
       inbox: this.inbox.file,
       lastSentId: this.lastSentId,
       modules: this.loader.describe().map(m => `${m.name}${m.loaded ? '' : m.disabled ? ' (disabled)' : ' (NOT LOADED)'}`),
@@ -341,27 +362,6 @@ class Bot {
     return { results, commands };
   }
 
-  // Full restart. Under systemd we exit with EXIT_RESTART and the unit brings
-  // us back; otherwise we re-spawn ourselves detached with the same argv.
-  async restart() {
-    setTimeout(async () => {
-      const code = await this.shutdown(EXIT_RESTART);
-      if (!UNDER_SYSTEMD()) {
-        const out = fs.openSync(paths.logFile(), 'a');
-        const child = spawn(process.execPath, process.argv.slice(1), { detached: true, stdio: ['ignore', out, out], env: process.env });
-        child.unref();
-        process.exit(0);
-      }
-      process.exit(code);
-    }, 200);
-    return { restarting: true, mode: UNDER_SYSTEMD() ? 'systemd' : 'respawn' };
-  }
-
-  async stop() {
-    setTimeout(async () => { await this.shutdown(0); process.exit(0); }, 200);
-    return { stopping: true, pid: process.pid };
-  }
-
   // Public API handed to modules as ctx.core.
   api() {
     return {
@@ -372,12 +372,13 @@ class Bot {
       thread: a => this.thread(a),
       syncCommands: () => this.syncCommands(),
       reload: a => this.reload(a),
+      commands: () => this.loader.commandsJSON(),
       modules: () => this.loader.describe(),
       status: () => this.status(),
     };
   }
 
-  // ---- local control socket ---------------------------------------------
+  // ---- local control ops (called by src/app.js) --------------------------
 
   async handle(op, args, { signal }) {
     switch (op) {
@@ -389,8 +390,6 @@ class Bot {
       case 'react': return this.react(args);
       case 'thread': return this.thread(args);
       case 'reload': return this.reload(args);
-      case 'restart': return this.restart();
-      case 'stop': return this.stop();
       case 'modules': return this.loader.describe();
       case 'inbox': return this.inbox.recent({}, Number(args.limit) || 20);
       case 'sync-commands': return this.syncCommands(true);
@@ -408,4 +407,4 @@ function formatOptions(data = []) {
   return data.map(o => (o.options ? `${o.name} ${formatOptions(o.options)}` : `${o.name}:${o.value}`)).join(' ');
 }
 
-module.exports = { Bot, PolicyError, EXIT_RESTART };
+module.exports = { Bot, PolicyError };

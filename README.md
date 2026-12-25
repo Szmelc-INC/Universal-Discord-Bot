@@ -1,58 +1,97 @@
 # agent-bot
 
-An agent-native Discord bot. It is a lean fork of
-[Universal-Discord-Bot](https://github.com/Szmelc-INC/Universal-Discord-Bot) (discord.js 14, Node >= 22.12).
+A Discord-based harness for Claude agents. Send the bot a direct message and an agent works on it in its own sandbox,
+shows live progress, asks with buttons and answers with a card. Reply to continue.
 
-Claude (the agent) uses this bot to talk with Sernik in both directions and to manage things over Discord. The bot belongs to the agent:
-- the agent drives it from a terminal through a local CLI (`bin/agentbot`);
-- the agent writes and hot-reloads its modules;
-- the agent extends it with new modules.
+It runs two bots in one process: **Opus** (model `opus`) and **Szmelc Agents** (model `sonnet`). Both obey exactly one
+person. It started as a lean fork of [Universal-Discord-Bot](https://github.com/Szmelc-INC/Universal-Discord-Bot) and
+lives on that repository's `agent` branch (Node >= 22.12, discord.js 14, Claude Agent SDK).
 
-## Architecture
+## Using it from Discord
 
-```
- terminal (Claude)                      bot process (node main.js)
- ─────────────────                      ──────────────────────────────────────────
- bin/agentbot  ──NDJSON over unix──▶  src/ipc.js ─▶ Bot.handle(op)
-   send/read/wait-reply/...  socket     │
-   (0600, $XDG_RUNTIME_DIR)             ├─ src/policy.js   allowlist guard (in + out)
-                                        ├─ src/inbox.js    JSONL inbox + ring buffer
- tail -f inbox.jsonl  ◀──────────────── ├─ src/loader.js   hot-reloadable modules/
-                                        └─ discord.js Client (gateway)
-```
-
-| Path | Role |
+| You do | What happens |
 |---|---|
-| `main.js` | Entry point. Loads `config.json`, reads the token from the keyring and starts the bot. |
-| `src/bot.js` | Wires the Discord client. Every send/read/react/thread goes through `resolveTarget()` and then the policy check. Holds the socket op table. |
-| `src/ipc.js` | Socket server and client. One JSON request per line, one JSON response per line. |
-| `src/policy.js` | The single allowlist guard, used at both edges. |
-| `src/inbox.js` | Appends every accepted inbound message, reaction and command to `inbox.jsonl`. `wait-reply` checks the backlog before it blocks, so a reply that arrives between `send` and `wait-reply` is not lost. |
-| `src/loader.js` | Module registry. See [MODULES.md](MODULES.md) for the contract. |
-| `src/docs.js`, `scripts/gen-docs.js` | Offline docs index, built from the installed packages. |
-| `src/scaffold.js`, `templates/module.js.tmpl` | `agentbot new-module`. |
-| `modules/` | `reload`, `help`, `docs`, `manage`, `sztab` (see MODULES.md). |
-| `systemd/agentbot.service` | User unit. Shipped, **not enabled**. |
-| `scripts/list-guilds.js` | Lists guild ids and names over REST, used to fill the allowlist. |
+| Send a DM | New session with its own sandbox. Attachments and forwarded messages are passed on. |
+| Reply to any message of a session | Continues that session. |
+| Reply to a question card, or click it | Answers the agent. |
+| @mention the bot on the server | Same as a DM (setting `guildMentions`). |
 
-Runtime files live outside the repo:
-- socket: `$XDG_RUNTIME_DIR/agentbot/agentbot.sock`
-- inbox: `~/.local/state/agentbot/inbox.jsonl`
-- log and pidfile: `~/.local/state/agentbot/bot.log` and `~/.local/state/agentbot/bot.pid`
+| Command | |
+|---|---|
+| `/help` | Guide with topics |
+| `/new`, `/sessions`, `/stop` | Start with chosen model/effort/sandbox, browse and manage, stop everything |
+| `/run` | Execute bash, python, node, go or C in a sandbox right away, no agent involved |
+| `/sandbox` | Files, background jobs, network log and mode, delete |
+| `/config` | Every setting, per bot or for all bots |
+| `/status` | Bots, runs, sandboxes, Claude usage |
+| `/manage`, `/sztab`, `/docs`, `/reload` | Server basics, SZTAB bridge, offline docs, hot reload |
 
-The `AGENTBOT_SOCKET`, `AGENTBOT_STATE`, `AGENTBOT_CONFIG` and `AGENTBOT_MODULES` environment variables override these locations. The tests use them.
+**What a reply sends.** The default `continueMode` is `clear`: the agent starts with an empty context and gets a short
+handoff (the last turns, shortened, and a file list). The full text of any earlier turn is one `history` tool call away.
+A long session therefore costs a few thousand tokens per reply instead of caching the whole transcript again.
+`resume` replays the transcript; `auto` does so only within `resumeWindowMin` of the last run.
 
 ## Setup
 
 ```sh
-npm install
-npm run docs:build      # optional; the index is also built lazily on first `docs` query
+npm install --omit=optional   # the SDK's bundled claude (200 MB) is not needed; the installed one is used
+cp .env.example .env && chmod 600 .env
 npm test
-bin/agentbot start      # detached; logs to ~/.local/state/agentbot/bot.log
-bin/agentbot status
+bin/agentbot start            # or the systemd unit, see Restart
 ```
 
-Token: `secret-tool lookup service szmelc-discord bot opus`. The bot reads it at runtime. The lookup attributes are set in `config.json` under `tokenLookup`.
+Needs `claude` (logged in), `bwrap`, `socat` and a systemd user session.
+
+- `.env`: `DISCORD_TOKEN_OPUS`, `DISCORD_TOKEN_AGENTS`. Gitignored. A missing line falls back to
+  `secret-tool lookup service szmelc-discord bot <name>`.
+- `config.json` (host only): owner, server allowlist, bots, extra read-only sandbox mounts, paths of `claude`, `sz` and `budget`.
+- Settings (`/config` or `agentbot config`): everything else. Order, strongest first: session, saved for this bot, saved
+  for all, `config.json` for this bot, `config.json`, default. Schema with limits: `src/settings.js`.
+
+To add a bot: add an entry under `bots` in `config.json` and its token to `.env`, then restart.
+
+## Architecture
+
+```
+ Discord ◀──▶ src/bot.js (one per bot: gateway, allowlist, modules)
+                 │ modules/session.js, sandbox.js, config.js, status.js, help.js
+                 ▼
+ src/app.js ── src/harness.js ── src/agent.js ── claude (Agent SDK)
+     │             │ queue, live cards, questions      │ tools: exec read write edit jobs history card file
+     │             ▼                                   ▼
+     │         src/store.js (sessions)            src/sandbox.js ── bwrap in agentbot-<id>.slice
+     │                                                 └─ src/egress.js (filtering proxy, only way out)
+     └─ src/ipc.js ◀── bin/agentbot (unix socket, 0600)
+```
+
+| Path | Role |
+|---|---|
+| `src/app.js` | Bots, shared services, control socket ops |
+| `src/harness.js`, `src/cards.js` | Runs, queue, handoff, questions and approvals; the messages they produce |
+| `src/agent.js` | One run through the Agent SDK: system prompt, tools, permission callback |
+| `src/sandbox.js`, `src/egress.js` | Isolation, limits, jobs, published ports, files; network policy |
+| `src/settings.js`, `src/store.js` | Setting schema and layers; sessions and the message index |
+| `src/ui.js` | Components V2 building blocks |
+| `src/bot.js`, `src/policy.js`, `src/loader.js`, `src/inbox.js` | Discord wiring, allowlist, hot reload, inbound log |
+
+State is in `~/.local/state/agentbot/`: `sessions/`, `sandboxes/<id>/work/`, `settings.json`, `inbox.jsonl`. The socket is
+`$XDG_RUNTIME_DIR/agentbot/agentbot.sock`. `AGENTBOT_STATE`, `AGENTBOT_SOCKET`, `AGENTBOT_CONFIG`, `AGENTBOT_ENV` and
+`AGENTBOT_MODULES` override the paths.
+
+## Sandboxes on the host
+
+```sh
+agentbot sbx ls                      # state, size, jobs, published ports
+agentbot sbx shell <id>              # interactive shell inside
+agentbot sbx run <id> 'pytest -q'
+agentbot sbx logs <id> <job>
+systemctl --user status 'agentbot-*' # every command is a systemd unit
+systemctl --user stop agentbot-<id>.slice
+```
+
+The files are plain files in `sandboxes/<id>/work/`. Treat them as untrusted on the host: do not run `git`, `direnv` or a
+build there outside `sbx shell`, since repository config can execute code. Background jobs survive a restart of the bot;
+idle sandboxes stop after `idleStopMin`, and files stay until you delete the sandbox.
 
 ## CLI (`bin/agentbot`)
 
@@ -95,8 +134,9 @@ Request: `{"v":1,"id":1,"op":"send","args":{"target":"dm","text":"hi"}}\n`
 
 Response: `{"id":1,"ok":true,"result":{...}}\n`, or on failure `{"id":1,"ok":false,"error":"..."}\n`
 
-Core ops:
+`args.bot` picks a bot (default: the first one). Core ops:
 - `ping`, `status`, `modules`, `inbox`
+- `ask`, `sessions`, `session`, `session-stop`, `session-rm`, `settings`, `settings-set`, `settings-reset`, `sbx-*`
 - `send`, `read`, `wait-reply`, `react`, `thread`
 - `reload`, `restart`, `stop`, `sync-commands`
 - `call` (`{"target":"<module>.<op>","args":{...}}`)
@@ -111,7 +151,7 @@ If the client disconnects, the handler's AbortSignal fires and a pending `wait-r
 - If `agentbot.service` is active, it runs `systemctl --user restart`.
 - Otherwise the bot re-spawns itself detached. Under the unit, the bot exits with code 75 and the unit brings it back (`RestartForceExitStatus=75`).
 
-The unit is shipped but not enabled. To enable it (only with Sernik's OK):
+The unit:
 
 ```sh
 ln -s "$PWD/systemd/agentbot.service" ~/.config/systemd/user/
@@ -120,19 +160,24 @@ systemctl --user daemon-reload && systemctl --user enable --now agentbot.service
 
 ## Security model
 
-- **Token.** It is read from the keyring at runtime. It is never written to disk, env, config, logs or the socket. It is a non-enumerable property, and `status` never serializes the client. The `sz` child processes do not get it.
-- **Allowlist, fail closed** (`config.json`):
-  - `allowedGuilds` (Zaplecze.exe) and `allowedUsers` (Sernik). `deniedGuilds` (𝐒𝐳𝐦𝐞𝐥𝐜™) always wins.
-  - Inbound: messages, reactions and interactions from anyone or anywhere else are dropped silently.
-  - Outbound: every send, read, react, thread, embed and channel creation must resolve to an allowlisted guild channel or to a DM with an allowlisted user.
-  - Slash commands are registered **per guild**, on the allowlisted guilds only. There are never global commands.
-  - Mentions are disabled by default (`allowedMentions: { parse: [] }`).
-- **Owner only.** Module commands default to `ownerOnly: true` (user id 818166724641030193).
-- **No code from Discord.**
-  - There is no eval and no shell. New code only arrives as files the agent writes locally, which are loaded with `reload`.
-  - The old `shell.js`, `file_upload.js` (host file exfiltration) and `settings.js` (it could rewrite the allowlist from Discord) are not carried over.
-  - The SZTAB bridge runs `sz` via `execFile` with a fixed argv built from validated fields. Kinds are an enum. Values starting with `-` are rejected. Secrets (`S-*`, kind `secret`) are refused.
-- **Local control.** The socket directory is 0700 and the socket is 0600. Only the same Unix user can drive the bot.
+- **One owner.** `config.json` refuses a second user. Messages, commands, clicks and forms from anyone else are dropped
+  before any module sees them. Commands exist only on allowlisted servers and in the bot's DMs.
+- **The agent cannot touch the host.** `claude` itself runs on the host because it needs the login, so it gets no
+  built-in Bash, Read, Write or Edit. Its command and file tools execute inside the sandbox. User settings, hooks,
+  plugins, skills, memory and MCP connectors are not loaded, and a run aborts if any unexpected tool shows up.
+- **Sandbox.** Separate user, mount, PID, IPC and network namespaces, no capabilities, no nested user namespaces.
+  Visible: `/usr` read-only, the working directory, the attachment folder read-only. Not visible: home, `/etc` secrets,
+  `/run`, D-Bus, the display. Memory, CPU, process and file size limits are per sandbox.
+- **Network.** The only way out is a proxy that allows ports 80 and 443, refuses private addresses (loopback, LAN,
+  link-local) after resolving, and in `ask` mode sends a card for unknown domains. No DNS query is made for a name that
+  was not allowed. Allowed domains such as github.com could still receive data from the sandbox.
+- **Files.** The bot never opens a path inside a working directory itself, so planted symlinks lead nowhere.
+- **Host-only settings.** Owner, allowlists, tokens and mounts cannot be changed from Discord.
+- **Tokens** live in `.env` (0600) or the keyring and in this process' memory; child processes do not inherit them.
+- **Not covered.** Sandboxes share the kernel with the host; a kernel exploit is out of scope. There is no disk quota:
+  everything stops when less than 1.5 GiB is free.
+- **SZTAB bridge.** Runs `sz` via `execFile` with a fixed argv; secrets are refused.
+- **Local control.** The socket directory is 0700, the socket 0600.
 
 ## Privileged intents
 

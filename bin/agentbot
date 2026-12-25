@@ -11,7 +11,16 @@ const ROOT = path.resolve(__dirname, '..');
 const paths = require(path.join(ROOT, 'src', 'paths'));
 const ipc = require(path.join(ROOT, 'src', 'ipc'));
 
-const USAGE = `agentbot: control the agent Discord bot over its local socket
+const USAGE = `agentbot: control the agent Discord bots over their local socket
+
+Agent sessions (the same ones you see on Discord)
+  ask <prompt...> [--session ID] [--sandbox ID] [--file PATH]... [--model M] [--effort E] [--target T] [--wait] [--stdin]
+  sessions [-n N] | session <id> | session stop [id] | session rm <id> [--sandbox]
+  config | config get <key> | config set <key> <value> | config reset <key>     (--bot NAME: that bot only)
+
+Sandboxes
+  sbx ls | sbx new [name] | sbx path <id> | sbx shell <id> | sbx run <id> <command...> [--timeout SEC]
+  sbx logs <id> <job> [-n N] | sbx net <id> [off|ask|open] | sbx stop <id> | sbx rm <id>
 
 Messaging
   send <target> [text...] [--file PATH]... [--stdin] [--reply-to ID] [--ping]
@@ -34,14 +43,15 @@ Bot lifecycle / development
   docs <query...> [--limit N] [--rebuild]
 
 Targets: channel id, #name, <guildId>/<name>, dm (owner), dm:<userId>.
-Global: --json (raw JSON output), --socket PATH. Socket: ${paths.socketPath()}`;
+Global: --bot NAME (default: the first one), --json (raw JSON output), --socket PATH. Socket: ${paths.socketPath()}`;
 
 function die(msg, code = 1) { process.stderr.write(`agentbot: ${msg}\n`); process.exit(code); }
 
 let JSON_OUT = false;
 let SOCKET = paths.socketPath();
 
-const call = (op, args = {}, opts) => ipc.request(SOCKET, op, args, opts);
+let BOT;
+const call = (op, args = {}, opts) => ipc.request(SOCKET, op, { ...(BOT && { bot: BOT }), ...args }, opts);
 
 function fmtMsg(m) {
   if (!m) return '(none)';
@@ -84,8 +94,75 @@ function unitActive() {
   catch { return false; }
 }
 
+const size = n => (n === null ? '?' : n < 1048576 ? `${Math.round(n / 1024)}K` : `${(n / 1048576).toFixed(1)}M`);
+const LONG = { timeoutMs: 0 };
+
 const commands = {
   async help() { console.log(USAGE); },
+
+  async ask(argv) {
+    const { values: v, positionals: p } = opts(argv, {
+      session: { type: 'string' }, sandbox: { type: 'string' }, file: { type: 'string', multiple: true }, model: { type: 'string' }, effort: { type: 'string' },
+      target: { type: 'string' }, wait: { type: 'boolean' }, stdin: { type: 'boolean' },
+    });
+    const prompt = [p.join(' '), v.stdin ? await readStdin() : ''].filter(Boolean).join('\n\n');
+    if (!prompt) die('usage: ask <prompt...> [--session ID] [--wait]');
+    const r = await call('ask', { prompt, session: v.session, sandbox: v.sandbox, target: v.target, wait: !!v.wait, files: (v.file || []).map(f => path.resolve(f)), set: { model: v.model, effort: v.effort } }, LONG);
+    out(r, x => (v.wait ? `${x.answer || x.error}\n\n[${x.session} ${x.status} ${Math.round(x.ms / 1000)}s]` : `session ${x.session} (sandbox ${x.sandbox}) started; answer comes to Discord`));
+    if (v.wait && r.status !== 'done') process.exitCode = 1;
+  },
+
+  async sessions(argv) {
+    const { values: v } = opts(argv, { n: { type: 'string', short: 'n' } });
+    out(await call('sessions', { limit: Number(v.n || 25) }), l => l.map(s => `${s.id}  ${s.sandbox}  ${s.bot.padEnd(8)} ${s.status.padEnd(11)} ${String(s.turns).padStart(3)}  ${s.updatedAt.slice(0, 16).replace('T', ' ')}  ${s.title}`).join('\n') || '(no sessions)');
+  },
+
+  async session(argv) {
+    const { values: v, positionals: [a, b] } = opts(argv, { sandbox: { type: 'boolean' } });
+    if (a === 'stop') return out(await call('session-stop', { id: b }), r => `stopped ${r.stopped} run(s)`);
+    if (a === 'rm') { if (!b) die('usage: session rm <id> [--sandbox]'); return out(await call('session-rm', { id: b, sandbox: !!v.sandbox }, LONG), r => `removed ${r.removed}`); }
+    if (!a) die('usage: session <id> | session stop [id] | session rm <id>');
+    return out(await call('session', { id: a, markdown: !JSON_OUT }), x => x);
+  },
+
+  async config(argv) {
+    const [sub, key, ...rest] = argv;
+    if (sub === 'set') { if (!key || !rest.length) die('usage: config set <key> <value>'); return out(await call('settings-set', { key, value: rest.join(' ') }), r => `${r.key} = ${r.value}`); }
+    if (sub === 'reset') { if (!key) die('usage: config reset <key>'); return out(await call('settings-reset', { key }), r => `${r.key} = ${r.value}`); }
+    const all = (await call('settings')).filter(x => sub !== 'get' || x.key === key);
+    if (!all.length) die(`unknown setting "${key}"`);
+    return out(all, l => l.map(x => `${x.key.padEnd(16)} ${String(x.value).slice(0, 60).padEnd(24)} [${x.source}] ${x.help}`).join('\n'));
+  },
+
+  async sbx(argv) {
+    const { values: v, positionals: [sub, id, ...rest] } = opts(argv, { timeout: { type: 'string' }, n: { type: 'string', short: 'n' } });
+    const need = () => id || die(`usage: sbx ${sub} <id>`);
+    switch (sub) {
+      case 'ls': return out(await call('sbx-ls', {}, LONG), l => l.map(b => `${b.id}  ${b.running ? 'running' : 'stopped'}  net=${b.netMode.padEnd(4)} ${size(b.size).padStart(7)}  ${b.lastUsedAt.slice(0, 16).replace('T', ' ')}  ${b.name}${b.jobs.filter(j => j.active).map(j => `\n        job ${j.name}${j.port ? ` http://127.0.0.1:${j.port}` : ''}: ${j.command}`).join('')}`).join('\n') || '(no sandboxes)');
+      case 'new': return out(await call('sbx-new', { name: [id, ...rest].filter(Boolean).join(' ') }), b => b.id);
+      case 'path': { need(); const b = (await call('sbx-ls', {}, LONG)).find(x => x.id === id); return b ? console.log(b.path) : die(`no sandbox ${id}`); }
+      case 'shell': {
+        need();
+        const [file, ...args] = (await call('sbx-shell', { id })).argv;
+        const r = require('node:child_process').spawnSync(file, args, { stdio: 'inherit' });
+        process.exitCode = r.status ?? 1;
+        return;
+      }
+      case 'run': {
+        need();
+        const r = await call('sbx-exec', { id, command: rest.join(' '), timeout: v.timeout }, LONG);
+        if (JSON_OUT) out(r); else process.stdout.write(r.output);
+        if (r.timedOut) process.stderr.write('agentbot: timed out\n');
+        process.exitCode = r.code || 0;
+        return;
+      }
+      case 'logs': need(); return out(await call('sbx-logs', { id, name: rest[0], lines: Number(v.n || 100) }), r => r.log);
+      case 'net': need(); return out(await call('sbx-net', { id, mode: rest[0] }), r => `${r.id} net=${r.netMode || '(default)'}`);
+      case 'stop': need(); return out(await call('sbx-stop', { id }, LONG), () => `stopped ${id}`);
+      case 'rm': need(); return out(await call('sbx-rm', { id }, LONG), () => `removed ${id}`);
+      default: return die('usage: sbx ls|new|path|shell|run|logs|net|stop|rm');
+    }
+  },
 
   async send(argv) {
     const { values: v, positionals: p } = opts(argv, {
@@ -199,8 +276,11 @@ const commands = {
   async status(argv) {
     opts(argv, {});
     out(await call('status'), s => [
-      `bot      ${s.bot.tag} (${s.bot.id}) pid ${s.pid} up ${s.uptimeSec}s ws ${s.wsPingMs}ms${s.systemd ? ' [systemd]' : ''}`,
-      `intent   MessageContent: ${s.messageContentIntent ? 'on' : 'OFF (only DMs/mentions carry content)'}`,
+      `process  pid ${s.pid} up ${s.uptimeSec}s${s.systemd ? ' [systemd]' : ''}`,
+      ...s.bots.map(b => `bot      ${b.name}: ${b.tag} (${b.id}) model ${b.model} ws ${b.wsPingMs}ms${b.messageContentIntent ? '' : ' MessageContent OFF (only DMs/mentions carry content)'}`),
+      `runs     ${s.harness.running.length} running, ${s.harness.queued} queued, ${s.harness.sessions} sessions`,
+      `sandbox  ${s.sandboxes.running} running of ${s.sandboxes.total} in ${s.sandboxes.root}`,
+      ...(s.budget ? [`claude   ${s.budget.reason}`] : []),
       ...s.guilds.map(g => `guild    ${g.id} ${g.allowed ? 'ALLOWED' : 'ignored'} ${g.name}`),
       `socket   ${s.socket}`, `inbox    ${s.inbox}`, `lastSent ${s.lastSentId || '-'}`,
       `modules  ${s.modules.join(', ')}`,
@@ -215,7 +295,7 @@ const commands = {
   async reload(argv) {
     const { positionals: [module] } = opts(argv, {});
     const r = await call('reload', { module }, { timeoutMs: 60000 });
-    out(r, x => [...x.results.map(m => `${m.ok ? 'ok ' : 'ERR'} ${m.name}${m.ok ? ` v${m.version}` : `: ${m.error}${m.kept ? ' (previous version kept)' : ''}`}`),
+    out(r, x => [...x.results.map(m => `${m.ok ? 'ok ' : 'ERR'} ${m.bot}/${m.name}${m.ok ? ` v${m.version}` : `: ${m.error}${m.kept ? ' (previous version kept)' : ''}`}`),
       x.commands?.error ? `commands: sync failed: ${x.commands.error}` : `commands: ${x.commands.changed ? `synced ${x.commands.count}` : 'unchanged'}`].join('\n'));
     if (r.results.some(m => !m.ok)) process.exitCode = 3;
   },
@@ -285,6 +365,8 @@ const commands = {
   if (gi >= 0) { JSON_OUT = true; argv.splice(gi, 1); }
   const si = argv.indexOf('--socket');
   if (si >= 0) { SOCKET = argv[si + 1]; argv.splice(si, 2); }
+  const bi = argv.indexOf('--bot');
+  if (bi >= 0) { BOT = argv[bi + 1]; argv.splice(bi, 2); }
   const [cmd = 'help', ...rest] = argv;
   const fn = commands[cmd === '-h' || cmd === '--help' ? 'help' : cmd];
   if (!fn) die(`unknown command "${cmd}"; try \`agentbot help\``);

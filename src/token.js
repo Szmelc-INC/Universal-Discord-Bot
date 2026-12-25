@@ -1,11 +1,10 @@
 'use strict';
-// Reads the bot token from the desktop keyring at runtime. The token is never
-// written to disk, env, config or logs; it only lives in this process' memory.
+// Bot tokens: .env first (bots.<name>.tokenEnv), desktop keyring as fallback.
+// A token only ever lives in this process' memory: never in config.json, logs,
+// process.env or error messages.
 const { execFileSync } = require('node:child_process');
 
-const DEFAULT_LOOKUP = ['service', 'szmelc-discord', 'bot', 'opus'];
-
-function readToken(lookup = DEFAULT_LOOKUP) {
+function keyring(lookup) {
   let out;
   try {
     out = execFileSync('/usr/bin/secret-tool', ['lookup', ...lookup], {
@@ -22,4 +21,12 @@ function readToken(lookup = DEFAULT_LOOKUP) {
   return token;
 }
 
-module.exports = { readToken, DEFAULT_LOOKUP };
+// bot: { name, tokenEnv, tokenLookup }
+function readToken(bot, env = {}, lookup = keyring) {
+  const fromEnv = env[bot.tokenEnv];
+  if (fromEnv) return fromEnv;
+  try { return lookup(bot.tokenLookup); }
+  catch (e) { throw new Error(`no token for bot "${bot.name}": ${bot.tokenEnv} is not set in .env and ${e.message}`); }
+}
+
+module.exports = { readToken };

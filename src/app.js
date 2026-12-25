@@ -1,0 +1,170 @@
+'use strict';
+// The process: every configured bot, the services they share (inbox, settings,
+// sessions, sandboxes, harness) and the local control socket.
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const paths = require('./paths');
+const ipc = require('./ipc');
+const { Bot } = require('./bot');
+const { Inbox } = require('./inbox');
+const { Settings, SCHEMA } = require('./settings');
+const { SessionStore } = require('./store');
+const { SandboxManager } = require('./sandbox');
+const { Harness } = require('./harness');
+const { runAgent } = require('./agent');
+const { createBudget } = require('./budget');
+
+const EXIT_RESTART = 75; // systemd unit: RestartForceExitStatus=75
+const UNDER_SYSTEMD = () => process.env.AGENTBOT_SYSTEMD === '1'; // set by systemd/agentbot.service
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+class App {
+  // tokens: bot name -> token. agent: replaces the real agent in tests.
+  constructor({ config, tokens, socketPath = paths.socketPath(), agent }) {
+    this.config = config;
+    this.socketPath = socketPath;
+    this.startedAt = Date.now();
+    this.inbox = new Inbox(paths.inboxFile(), { backlog: config.inbox.backlog });
+    this.settings = new Settings({ file: paths.settingsFile(), config });
+    this.sessions = new SessionStore(paths.sessionsDir());
+    this.sandboxes = new SandboxManager({
+      root: config.sandbox.root || paths.sandboxesDir(), runRoot: path.join(path.dirname(socketPath), 'sbx'),
+      settings: this.settings, mounts: config.sandbox.mounts, log,
+    });
+    this.budget = createBudget(config.budget.bin);
+    this.harness = new Harness({
+      settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, budget: this.budget, log,
+      runAgent: agent || (run => runAgent(run, { claudeBin: config.claude.bin, log })),
+    });
+    this.harness.label = name => config.bots.find(b => b.name === name)?.label;
+    this.harness.surfaceFor = (name, channelId) => this.bot(this.bots.has(name) ? name : undefined).surface(channelId);
+    this.bots = new Map();
+    const shared = { inbox: this.inbox, settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, harness: this.harness, app: this };
+    for (const cfg of config.bots.filter(b => b.enabled && tokens[b.name])) {
+      this.bots.set(cfg.name, new Bot({ config, bot: cfg, token: tokens[cfg.name], shared }));
+    }
+    if (!this.bots.size) throw new Error('no bot has a token');
+  }
+
+  bot(name) {
+    if (!name) return this.bots.values().next().value;
+    const b = this.bots.get(name);
+    if (!b) throw new Error(`no running bot "${name}" (have: ${[...this.bots.keys()].join(', ')})`);
+    return b;
+  }
+
+  async start() {
+    for (const [name, bot] of [...this.bots]) {
+      try { await bot.start(); }
+      catch (e) { log(`[app] bot ${name} failed to start: ${e.message}`); await bot.shutdown(); this.bots.delete(name); }
+    }
+    if (!this.bots.size) throw new Error('no bot could log in');
+    this.ipc = await ipc.createServer(this.socketPath, (op, args, meta) => this.handle(op, args, meta), { log });
+    fs.writeFileSync(paths.pidFile(), String(process.pid));
+    await this.sandboxes.recover();
+    this.sweeper = setInterval(() => this.sandboxes.sweep().catch(e => log(`[sandbox] sweep: ${e.message}`)), 60e3);
+    log(`[app] ${this.bots.size} bot(s) up, control socket ${this.socketPath}`);
+  }
+
+  async shutdown(code = 0) {
+    if (this._stopping) return code;
+    this._stopping = true;
+    log(`[app] shutting down (code ${code})`);
+    clearInterval(this.sweeper);
+    await this.harness.close();
+    try { await this.ipc?.close(); } catch {}
+    for (const b of this.bots.values()) await b.shutdown();
+    this.sandboxes.close();
+    try { if (fs.readFileSync(paths.pidFile(), 'utf8').trim() === String(process.pid)) fs.unlinkSync(paths.pidFile()); } catch {}
+    return code;
+  }
+
+  // Full restart. Under systemd we exit with EXIT_RESTART and the unit brings
+  // us back; otherwise we re-spawn ourselves detached with the same argv.
+  restart() {
+    setTimeout(async () => {
+      const code = await this.shutdown(EXIT_RESTART);
+      if (!UNDER_SYSTEMD()) {
+        const out = fs.openSync(paths.logFile(), 'a');
+        spawn(process.execPath, process.argv.slice(1), { detached: true, stdio: ['ignore', out, out], env: process.env }).unref();
+        process.exit(0);
+      }
+      process.exit(code);
+    }, 200);
+    return { restarting: true, mode: UNDER_SYSTEMD() ? 'systemd' : 'respawn' };
+  }
+
+  stop() {
+    setTimeout(async () => { await this.shutdown(0); process.exit(0); }, 200);
+    return { stopping: true, pid: process.pid };
+  }
+
+  async status() {
+    const boxes = this.sandboxes.list();
+    return {
+      ...this.bot().status(), pid: process.pid, systemd: UNDER_SYSTEMD(), socket: this.socketPath,
+      uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+      bots: [...this.bots.values()].map(b => { const s = b.status(); return { name: b.name, tag: s.bot.tag, id: s.bot.id, wsPingMs: s.wsPingMs, messageContentIntent: s.messageContentIntent, model: this.settings.get('model', { bot: b.name }) }; }),
+      harness: { running: [...this.harness.running.keys()], queued: this.harness.queue.length, sessions: this.sessions.items.size },
+      sandboxes: { total: boxes.length, running: boxes.filter(b => b.running).length, root: this.sandboxes.root },
+      budget: await this.budget(),
+    };
+  }
+
+  // Ops of the control socket. The socket is 0600, so callers are the owner's
+  // own processes. Anything not listed here goes to one bot (args.bot).
+  async handle(op, args, meta) {
+    const { sessions, sandboxes, settings, harness } = this;
+    const session = id => sessions.get(id) || (() => { throw new Error(`no session ${id}`); })();
+    switch (op) {
+      case 'ping': return { pong: true, pid: process.pid };
+      case 'status': return this.status();
+      case 'restart': return this.restart();
+      case 'stop': return this.stop();
+      case 'reload': {
+        const out = [];
+        for (const b of args.bot ? [this.bot(args.bot)] : this.bots.values()) out.push({ bot: b.name, ...(await b.reload(args)) });
+        return { results: out.flatMap(o => o.results.map(r => ({ ...r, bot: o.bot }))), commands: out.at(-1).commands };
+      }
+      case 'ask': {
+        const s = args.session ? session(args.session) : null;
+        const surface = await this.bot(args.bot || s?.bot).surface(args.target || s?.channelId || 'dm');
+        const run = await harness.submit({
+          surface, prompt: args.prompt, sessionId: args.session, sandboxId: args.sandbox, overrides: overridesFrom(args.set),
+          files: (args.files || []).map(f => ({ name: path.basename(f), data: fs.readFileSync(f) })),
+        });
+        if (!args.wait) return { session: run.s.id, sandbox: run.s.sandboxId };
+        const turn = await run.done;
+        return { session: run.s.id, sandbox: run.s.sandboxId, status: turn.status, answer: turn.answer, error: turn.error, ms: turn.ms, usage: turn.usage, cost: turn.cost, mode: turn.mode };
+      }
+      case 'sessions': return sessions.list({ bot: args.bot, limit: args.limit || 25 }).map(s => ({ id: s.id, bot: s.bot, status: s.status, sandbox: s.sandboxId, turns: s.turns.length, title: s.title, updatedAt: s.updatedAt }));
+      case 'session': return args.markdown ? harness.transcript(session(args.id)) : session(args.id);
+      case 'session-stop': return { stopped: harness.stop(args.id) };
+      case 'session-rm': await harness.remove(args.id, { sandbox: !!args.sandbox }); return { removed: args.id };
+      case 'settings': return settings.all(args.bot || this.bot().name).map(x => ({ ...x, help: SCHEMA[x.key].en }));
+      case 'settings-set': return { key: args.key, value: settings.set(args.key, args.value, args.bot || 'global') };
+      case 'settings-reset': settings.reset(args.key, args.bot || 'global'); return { key: args.key, value: settings.get(args.key, { bot: args.bot }) };
+      case 'sbx-ls': return Promise.all(sandboxes.list().map(async b => ({ ...b, netMode: sandboxes.netMode(b.id), size: await sandboxes.size(b.id), path: sandboxes.work(b.id), jobs: await sandboxes.jobs(b.id) })));
+      case 'sbx-new': return sandboxes.create({ name: args.name || '' });
+      case 'sbx-exec': return sandboxes.exec(args.id, { command: args.command, timeoutSec: args.timeout, signal: meta.signal });
+      case 'sbx-shell': return { argv: await sandboxes.shellArgv(args.id) };
+      case 'sbx-logs': return { log: await sandboxes.jobLogs(args.id, args.name, args.lines) };
+      case 'sbx-net': if (args.mode && !SCHEMA.netMode.choices.includes(args.mode)) throw new Error('mode: off, ask or open'); return sandboxes.patch(args.id, { netMode: args.mode || null });
+      case 'sbx-stop': await sandboxes.stop(args.id); return { stopped: args.id };
+      case 'sbx-rm': await sandboxes.remove(args.id); return { removed: args.id };
+      default: return this.bot(args.bot).handle(op, args, meta);
+    }
+  }
+}
+
+const SESSION_KEYS = ['model', 'effort', 'continueMode', 'maxTurns', 'runTimeoutMin'];
+function overridesFrom(set = {}) {
+  const { coerce } = require('./settings');
+  return Object.fromEntries(Object.entries(set || {}).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => {
+    if (!SESSION_KEYS.includes(k)) throw new Error(`${k} cannot be set per session`);
+    return [k, coerce(k, v)];
+  }));
+}
+
+module.exports = { App, EXIT_RESTART, overridesFrom, SESSION_KEYS };

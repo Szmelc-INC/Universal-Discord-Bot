@@ -1,23 +1,72 @@
 'use strict';
-// /help: lists loaded modules with their slash commands and local ops.
-const { SlashCommandBuilder, MessageFlags } = require('discord.js');
+// /help: a guide with topics. The command list is generated from the loaded
+// modules, so it can never drift from what is registered.
+const ui = require('../src/ui');
+
+const { text, small, sep, row, button, option, select, card, show, desc, code } = ui;
+
+const TOPICS = {
+  start: ['Start', 'Start'], commands: ['Commands', 'Komendy'], sessions: ['Sessions and replies', 'Sesje i odpowiedzi'],
+  sandbox: ['Sandbox', 'Sandbox'], safety: ['Safety', 'Bezpieczeństwo'], host: ['On the host', 'Na hoście'],
+};
+
+function commandLines(ctx) {
+  const local = c => (ctx.settings.get('locale', { bot: ctx.bot }) === 'pl' && c.description_localizations?.pl) || c.description;
+  return ctx.core.commands().sort((a, b) => a.name.localeCompare(b.name)).map(c => {
+    const subs = (c.options || []).filter(o => o.type === 1).map(o => o.name);
+    return `**/${c.name}** ${local(c)}${subs.length ? `\n-# ${subs.join(' · ')}` : ''}`;
+  }).join('\n');
+}
+
+function body(ctx, topic) {
+  const { L } = ctx;
+  const set = k => ctx.settings.get(k, { bot: ctx.bot });
+  switch (topic) {
+    case 'commands': return commandLines(ctx);
+    case 'sessions': return L(
+      `**A direct message** starts a new session with its own sandbox.\n**Reply** to any message of a session to continue it. Current mode: \`${set('continueMode')}\`.\n- \`clear\`: fresh context plus a short summary of earlier turns; the agent can look up the full text when it needs it\n- \`resume\`: the whole transcript again (more tokens)\n- \`auto\`: resume while the prompt cache is warm, otherwise clear\n\nReplies to a running session wait in line. Replying to a question answers it. Attachments and forwarded messages work too. On the server, @mention me.`,
+      `**Prywatna wiadomość** zaczyna nową sesję z własnym sandboxem.\n**Odpowiedz (reply)** na dowolną wiadomość sesji, żeby ją kontynuować. Obecny tryb: \`${set('continueMode')}\`.\n- \`clear\`: czysty kontekst plus krótkie streszczenie poprzednich tur; pełny tekst agent dociąga sam, gdy go potrzebuje\n- \`resume\`: cała historia od nowa (więcej tokenów)\n- \`auto\`: resume, póki cache ciepły, potem clear\n\nOdpowiedzi do działającej sesji czekają w kolejce. Reply na pytanie jest odpowiedzią. Działają też załączniki i przekazane wiadomości. Na serwerze: @wzmianka.`);
+    case 'sandbox': return L(
+      `Every session works in its own isolated Linux directory. Files stay until you delete them.\n**/run** executes bash, python, node, go or C right away, without an agent.\n**/sandbox** shows files, background jobs, recent network requests and limits.\nNetwork mode is \`${set('netMode')}\`. In \`ask\` mode an unknown domain sends you a card with buttons.\nA server started by the agent can be opened on the host at 127.0.0.1.`,
+      `Każda sesja pracuje we własnym, odizolowanym katalogu Linuksa. Pliki zostają, dopóki ich nie usuniesz.\n**/run** od razu wykonuje bash, python, node, go albo C, bez agenta.\n**/sandbox** pokazuje pliki, zadania w tle, ostatnie żądania sieciowe i limity.\nTryb sieci: \`${set('netMode')}\`. W trybie \`ask\` nieznana domena wysyła Ci kartę z przyciskami.\nSerwer uruchomiony przez agenta otworzysz na hoście pod 127.0.0.1.`);
+    case 'safety': return L(
+      `Only <@${ctx.policy.ownerId}> is obeyed. Messages, buttons and commands from anyone else are ignored.\nThe agent has no tool that touches the host. Commands and files exist only inside the sandbox: no home directory, no host services, no local network.\nTokens, the owner, server allowlist and host mounts can only be changed in files on the host.`,
+      `Słucham tylko <@${ctx.policy.ownerId}>. Wiadomości, przyciski i komendy innych osób są ignorowane.\nAgent nie ma żadnego narzędzia dotykającego hosta. Komendy i pliki istnieją tylko w sandboxie: bez katalogu domowego, usług hosta i sieci lokalnej.\nTokeny, właściciela, listę serwerów i montowane katalogi zmienisz tylko w plikach na hoście.`);
+    case 'host': return ui.fence('agentbot ask "prompt" --wait\nagentbot sessions\nagentbot session <id>\nagentbot sbx ls\nagentbot sbx shell <id>\nagentbot sbx logs <id> <job>\nagentbot config\nagentbot status\nsystemctl --user status "agentbot-*"', 'bash');
+    default: return L(
+      `Send me a message and I get to work. Reply to my answer and we carry on.\n\n**Model** \`${set('model')}\` · effort \`${set('effort')}\`\n**Quick code** /run\n**Everything adjustable** /config`,
+      `Napisz do mnie, a biorę się do roboty. Odpowiedz na moją wiadomość, a pociągniemy temat dalej.\n\n**Model** \`${set('model')}\` · effort \`${set('effort')}\`\n**Szybki kod** /run\n**Wszystko do ustawienia** /config`);
+  }
+}
+
+function panel(ctx, topic = 'start') {
+  const { L } = ctx;
+  if (!TOPICS[topic]) topic = 'start';
+  const me = ctx.client?.user;
+  const head = `## ${me?.username || ctx.bot}\n### ${L(...TOPICS[topic])}`;
+  return card([
+    me?.displayAvatarURL ? ui.section(head, ui.thumb(me.displayAvatarURL({ size: 128 }))) : text(head),
+    text(body(ctx, topic)),
+    sep(),
+    select('help:topic', L('More…', 'Więcej…'), Object.entries(TOPICS).map(([k, t]) => option(L(...t), k, undefined, { default: k === topic }))),
+    row(button(L('New session', 'Nowa sesja'), 'session:newm', 'primary'), button(L('Run code', 'Uruchom kod'), 'sandbox:runm:-'), button(L('Sessions', 'Sesje'), 'session:list:0'), button(L('Settings', 'Ustawienia'), 'config:g:agent:bot'), button('Status', 'status:refresh')),
+    small(`agent-bot · ${code(ctx.bot)}`),
+  ], { color: ctx.settings.get('accentColor', { bot: ctx.bot }) });
+}
 
 module.exports = {
   name: 'help',
-  description: 'List modules, slash commands and local ops',
-  ownerOnly: true,
-  data: new SlashCommandBuilder().setName('help').setDescription('List bot modules, commands and ops'),
-
-  async execute(interaction, ctx) {
-    const lines = ctx.core.modules().map(m =>
-      `${m.loaded ? '+' : '-'} ${m.name}: ${m.description || ''}` +
-      (m.commands.length ? `\n    /${m.commands.join(' /')}` : '') +
-      (m.ops.length ? `\n    ops: ${m.ops.join(', ')}` : ''));
-    lines.push('', 'Local control: `agentbot help` on the host.');
-    await interaction.reply({ content: '```\n' + lines.join('\n').slice(0, 1900) + '\n```', flags: MessageFlags.Ephemeral });
+  description: 'Guide and command list',
+  commands: [{
+    name: 'help', ...desc('How this bot works and what it can do', 'Jak działa ten bot i co potrafi'),
+    options: [{ type: 3, name: 'topic', ...desc('Go straight to a topic', 'Przejdź od razu do tematu'), choices: Object.entries(TOPICS).map(([value, [en, pl]]) => ({ name: en, name_localizations: { pl }, value })) }],
+  }],
+  async execute(i, ctx) {
+    const p = panel(ctx, i.options.getString('topic') || 'start');
+    // In a DM the guide may stay visible; on the server it is only for you.
+    if (i.guildId) return show(i, p);
+    return i.reply(p);
   },
-
-  ops: {
-    list(args, ctx) { return ctx.core.modules(); },
-  },
+  async components(i, ctx) { await i.update(panel(ctx, i.values[0])); },
+  ops: { list(args, ctx) { return ctx.core.modules(); } },
 };
