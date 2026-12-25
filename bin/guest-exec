@@ -55,6 +55,7 @@ function spool(socket) {
   process.stdout.on('error', () => {});
   process.stdout.write(Buffer.from(r.output, 'base64'));
   if (r.reason) warn(`killed: ${r.reason === 'memory' ? 'out of memory' : r.reason === 'disk' ? 'disk limit exceeded' : r.reason}`);
+  if (r.note) warn(r.note);
   if (r.truncated) warn('the output was too long, the middle is missing');
   if (r.timedOut) warn('timed out');
   process.exitCode = r.timedOut ? 124 : r.code || (r.reason ? 137 : 0);

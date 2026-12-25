@@ -173,7 +173,8 @@ class SandboxManager {
 
   _slice(id) { return `agentbot-${id}.slice`; }
   _unitArgs(id, unit, ...extra) {
-    return ['--user', '--quiet', '--collect', `--unit=${unit}`, `--description=agentbot sandbox ${id}`, `--slice=${this._slice(id)}`,
+    // Without --expand-environment=no systemd replaces ${x} in commands itself.
+    return ['--user', '--quiet', '--collect', '--expand-environment=no', `--unit=${unit}`, `--description=agentbot sandbox ${id}`, `--slice=${this._slice(id)}`,
       '-p', 'NoNewPrivileges=yes', '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=3', '-p', 'LimitFSIZE=2G', '-p', 'LimitCORE=0', ...extra];
   }
 

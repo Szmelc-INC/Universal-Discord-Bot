@@ -56,6 +56,8 @@ test('sandbox isolation, limits, jobs and files', { skip: !usable && 'needs bwra
   let r = await sh(`cat ${secret}; ls -A /home /root /run /etc/shadow 2>&1; cat /proc/1/cmdline | head -c 5; exit 3`);
   assert.equal(r.code, 3);
   assert.doesNotMatch(r.output, /TOPSECRET|\.ssh|shadow:/);
+  r = await sh('x=5; echo "${x} $x $$" $HOME');
+  assert.match(r.output, /^5 5 \d+ \//, 'variables belong to bash, not to systemd');
   r = await sh('env');
   assert.doesNotMatch(r.output, /DISCORD|TOKEN|DBUS|WAYLAND|XDG_RUNTIME/);
   r = await sh('unshare -U true; touch /usr/x /etc/x; mount -t tmpfs x /mnt; echo done');

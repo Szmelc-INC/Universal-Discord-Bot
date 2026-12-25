@@ -234,29 +234,33 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     const st = fs.statfsSync(this.root);
     if (st.bavail * st.bsize < MIN_FREE) throw new Error('too little free disk space; sandboxes are paused');
     const [, , , u] = await Promise.all([this._ready(), this._limits(id, p), p.net && this._openProxy(id, l), this._usage(id)]);
-    if (u.kb > p.diskMb * 1024) throw new Error(`this sandbox uses ${Math.ceil(u.kb / 1024)} MB of its ${p.diskMb} MB; delete it to start over`);
-    if (u.files > this._files(p)) throw new Error(`this sandbox holds ${u.files} files, the limit is ${this._files(p)}; delete it to start over`);
-    this._watch(id, p, l);
-    return p;
+    // Over the limit a box still runs, so that files can be deleted: nothing can be
+    // written (fsize=0) and the watchdog kills at any growth. Twice as many files as allowed is too many even for that.
+    const max = { kb: p.diskMb * 1024, files: this._files(p) };
+    const over = u.kb > max.kb || u.files > max.files;
+    if (u.files > 2 * max.files) throw new Error(`this sandbox holds ${u.files} files, the limit is ${max.files}; delete the sandbox to start over`);
+    this._watch(id, { kb: Math.max(max.kb, u.kb), files: Math.max(max.files, u.files) }, l);
+    return { ...p, over: over && `the sandbox is over its limit (${Math.ceil(u.kb / 1024)} of ${p.diskMb} MB, ${u.files} of ${max.files} files): files can only be deleted until there is room` };
   }
 
   // Watches the disk while anything runs. It lives in podman's user namespace,
   // where it also sees files the gVisor process holds open after unlink, and it
   // kills by itself. If it dies, the box stops: no watchdog, no code.
-  _watch(id, p, l) {
+  _watch(id, max, l) {
     if (l.watch) return;
     const w = l.watch = spawn('/usr/bin/systemd-run', ['--user', '--quiet', '--collect', '--pipe', '--wait', '--expand-environment=no', '-p', `RuntimeMaxSec=${(JOB_HOURS + 2) * 3600}`, '-E', `CONTAINERS_CONF=${this.conf}`, '--',
-      '/usr/bin/podman', 'unshare', '/usr/bin/bash', '-c', this._script(), 'usage', this.work(id), this._cg(id), String(p.diskMb * 1024), String(this._files(p)), String(MIN_FREE / 1024)], { stdio: ['pipe', 'pipe', 'ignore'] });
+      '/usr/bin/podman', 'unshare', '/usr/bin/bash', '-c', this._script(), 'usage', this.work(id), this._cg(id), String(max.kb), String(max.files), String(MIN_FREE / 1024)], { stdio: ['pipe', 'pipe', 'ignore'] });
     let over = false;
     w.stdin.on('error', () => {});
     w.stdout.setEncoding('utf8');
-    w.stdout.on('data', d => { over ||= /^over$/m.test(d); });
+    w.stdout.on('data', d => { if (!over && l.watch === w && /^over$/m.test(d)) { over = true; this._killAll(id, l, 'disk'); } });
     w.once('error', () => {});
     w.once('close', () => {
       if (l.watch !== w) return; // ended by _idle()
       l.watch = null;
-      if (!over) this.log(`[guest] ${id}: the disk watchdog died, stopping the box`);
-      this._killAll(id, l, over ? 'disk' : 'watchdog');
+      if (over) return;
+      this.log(`[guest] ${id}: the disk watchdog died, stopping the box`);
+      this._killAll(id, l, 'watchdog');
     });
   }
 
@@ -295,14 +299,14 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
       '--network=none', '--no-hosts', '--hostname=box', '--http-proxy=false', '--sdnotify=ignore', '--log-driver=none', '--no-healthcheck', '--cgroups=disabled',
       '--tmpfs', '/sys/class/dmi:ro,size=4k', '--tmpfs', '/sys/devices/virtual/dmi:ro,size=4k', // the model of the mainboard is nobody's business
       '--memory', `${p.memoryMb}m`, '--cpus', String(Math.ceil(p.cpuPct / 100)), '--shm-size=64m', // what programs inside see; the slice enforces
-      '--ulimit', `nproc=${p.tasksMax}`, '--ulimit', `fsize=${p.diskMb * MB}`, '--ulimit', 'nofile=4096', '--ulimit', 'core=0',
+      '--ulimit', `nproc=${p.tasksMax}`, '--ulimit', `fsize=${p.over ? 0 : p.diskMb * MB}`, '--ulimit', 'nofile=4096', '--ulimit', 'core=0',
       ...mount(this.work(id), '/work', !p.write), ...mount(this.inbox(id), '/inbox', true), ...(p.net ? mount(path.join(this.runDir(id), 'net'), '/run/egress', true) : []),
       ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]), '-w', '/work', this.pins.image];
   }
 
   // Foreground command: { command } for bash or { argv }. stdin: string or
   // Buffer; stdinFd: an open file. raw: output stays a Buffer without our notes.
-  // Resolves { code, output, truncated, timedOut, aborted, reason, ms }.
+  // Resolves { code, output, truncated, timedOut, aborted, reason, note, ms }.
   async exec(id, { command, argv, stdin, stdinFd, timeoutSec, signal, onOutput, raw = false, maxOutput = MAX_OUTPUT } = {}) {
     if (argv ? !argv.length : typeof command !== 'string' || !command.trim()) throw new Error('empty command');
     const args = argv ? argv.map(String) : ['/bin/bash', '-c', command];
@@ -328,9 +332,10 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
         throw new Error('the sandbox did not start (details in the log of the bot)');
       }
       if (r.code !== 0 && !r.reason && this._oom(id) > oom) r.reason = 'memory';
+      r.note = p.over || null;
       if (raw) return r;
       const notes = { memory: `out of memory (${p.memoryMb} MB)`, disk: `disk limit exceeded (${p.diskMb} MB, ${this._files(p)} files)`, watchdog: 'stopped by the sandbox' };
-      return { ...r, output: r.output.toString() + (r.reason ? `\n[killed: ${notes[r.reason]}]` : '') };
+      return { ...r, output: r.output.toString() + (r.reason ? `\n[killed: ${notes[r.reason]}]` : '') + (r.note ? `\n[${r.note}]` : '') };
     } finally {
       l.active--;
       this._idle(l);
@@ -338,13 +343,16 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     }
   }
 
-  // BOX_RUN marks the processes of one command among those of the jobs.
+  // Inside the jobs' container. Every command gets its own pid namespace: when its
+  // unshare ends or is killed, everything it started dies, detached or not, and
+  // the command can neither see nor hide from that. BOX_RUN marks this unshare.
   _execArgs(id, what, args, stdin) {
-    return ['/usr/bin/podman', '--log-level=error', 'exec', ...(stdin ? ['-i'] : []), '-e', `BOX_RUN=${what}`, '-w', '/work', nameOf(id, 'keep'), ...args];
+    return ['/usr/bin/podman', '--log-level=error', 'exec', ...(stdin ? ['-i'] : []), '-e', `BOX_RUN=${what}`, '-w', '/work', nameOf(id, 'keep'),
+      '/usr/bin/unshare', '--user', '--map-current-user', '--pid', '--fork', '--kill-child', '--mount-proc', '--', ...args];
   }
 
   async _killInside(id, what) {
-    const script = 'for n in 1 2 3; do for p in /proc/[0-9]*; do grep -qzx "BOX_RUN=$1" "$p/environ" 2>/dev/null && kill -9 "${p#/proc/}"; done; done; true';
+    const script = 'for p in /proc/[0-9]*; do [[ $(cat "$p/comm") == unshare ]] && grep -qzx "BOX_RUN=$1" "$p/environ" && kill -9 "${p#/proc/}"; done 2>/dev/null; true';
     await this._podman(['exec', nameOf(id, 'keep'), '/bin/bash', '-c', script, 'kill', what], { timeout: 10000 });
   }
 
@@ -480,6 +488,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     l.active++;
     try {
       const p = await this._prepare(id);
+      if (p.over) throw new Error(p.over);
       await this._keeper(id, p, l);
       const what = `j${name}`;
       const r = await run('/usr/bin/systemd-run', [...this._unitArgs(id, what, inner(id), '-p', 'LogRateLimitBurst=2000'), '--', ...this._execArgs(id, what, ['/bin/bash', '-c', command], false)]);

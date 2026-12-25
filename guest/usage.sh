@@ -19,8 +19,8 @@ while read -r k n < <(usage); do
   [[ $cg ]] || exit 0
   read -r avail bsize < <(stat -f -c '%a %S' -- "$dir")
   if (( k > kb || n > files || avail * bsize / 1024 < floor )); then
+    echo over # first, so the bot knows why the command dies
     echo 1 > "$cg/cgroup.kill"
-    echo over
     exit 0
   fi
   read -r -t 0.7 _
