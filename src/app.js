@@ -13,7 +13,11 @@ const { SessionStore } = require('./store');
 const { SandboxManager } = require('./sandbox');
 const { Harness } = require('./harness');
 const { runAgent } = require('./agent');
+const { runWrapi } = require('./wrapi');
 const { createBudget } = require('./budget');
+const { Models, claudeModels, wrapiSites } = require('./models');
+const { createHostPaths } = require('./hostpath');
+const { childEnv } = require('./agent');
 
 const EXIT_RESTART = 75; // systemd unit: RestartForceExitStatus=75
 const UNDER_SYSTEMD = () => process.env.AGENTBOT_SYSTEMD === '1'; // set by systemd/agentbot.service
@@ -26,7 +30,12 @@ class App {
     this.socketPath = socketPath;
     this.startedAt = Date.now();
     this.inbox = new Inbox(paths.inboxFile(), { backlog: config.inbox.backlog });
-    this.settings = new Settings({ file: paths.settingsFile(), config });
+    this.hostPaths = createHostPaths({ roots: config.sandbox.hostRoots, blocked: [paths.ROOT, paths.stateDir(), path.dirname(socketPath), ...(config.sandbox.root ? [config.sandbox.root] : [])] });
+    this.settings = new Settings({ file: paths.settingsFile(), config, validators: { hostPath: p => this.hostPaths.resolve(p) } });
+    this.models = new Models({
+      file: path.join(paths.stateDir(), 'models.json'), log,
+      claude: () => (agent ? Promise.resolve([]) : claudeModels(config.claude.bin, childEnv())), wrapi: () => (agent ? Promise.resolve([]) : wrapiSites(config.wrapi.url)),
+    });
     this.sessions = new SessionStore(paths.sessionsDir());
     this.sandboxes = new SandboxManager({
       root: config.sandbox.root || paths.sandboxesDir(), runRoot: path.join(path.dirname(socketPath), 'sbx'),
@@ -35,12 +44,13 @@ class App {
     this.budget = createBudget(config.budget.bin);
     this.harness = new Harness({
       settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, budget: this.budget, log,
-      runAgent: agent || (run => runAgent(run, { claudeBin: config.claude.bin, log })),
+      models: this.models, hostPaths: this.hostPaths,
+      engines: agent ? { claude: agent, wrapi: agent } : { claude: run => runAgent(run, { claudeBin: config.claude.bin, log }), wrapi: run => runWrapi(run, { bin: config.wrapi.bin, log }) },
     });
     this.harness.label = name => config.bots.find(b => b.name === name)?.label;
     this.harness.surfaceFor = (name, channelId) => this.bot(this.bots.has(name) ? name : undefined).surface(channelId);
     this.bots = new Map();
-    const shared = { inbox: this.inbox, settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, harness: this.harness, app: this };
+    const shared = { inbox: this.inbox, settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, harness: this.harness, models: this.models, hostPaths: this.hostPaths, app: this };
     for (const cfg of config.bots.filter(b => b.enabled && tokens[b.name])) {
       this.bots.set(cfg.name, new Bot({ config, bot: cfg, token: tokens[cfg.name], shared }));
     }
@@ -62,6 +72,7 @@ class App {
     if (!this.bots.size) throw new Error('no bot could log in');
     this.ipc = await ipc.createServer(this.socketPath, (op, args, meta) => this.handle(op, args, meta), { log });
     fs.writeFileSync(paths.pidFile(), String(process.pid));
+    this.models.refresh(true).catch(e => log(`[models] ${e.message}`));
     await this.sandboxes.recover();
     this.sweeper = setInterval(() => this.sandboxes.sweep().catch(e => log(`[sandbox] sweep: ${e.message}`)), 60e3);
     log(`[app] ${this.bots.size} bot(s) up, control socket ${this.socketPath}`);
@@ -131,7 +142,7 @@ class App {
         const s = args.session ? session(args.session) : null;
         const surface = await this.bot(args.bot || s?.bot).surface(args.target || s?.channelId || 'dm');
         const run = await harness.submit({
-          surface, prompt: args.prompt, sessionId: args.session, sandboxId: args.sandbox, overrides: overridesFrom(args.set),
+          surface, prompt: args.prompt, sessionId: args.session, sandboxId: args.sandbox, overrides: overridesFrom(args.set), hostPath: args.path, hostAccess: args.ro ? 'read-only' : undefined,
           files: (args.files || []).map(f => ({ name: path.basename(f), data: fs.readFileSync(f) })),
         });
         if (!args.wait) return { session: run.s.id, sandbox: run.s.sandboxId };
@@ -142,11 +153,12 @@ class App {
       case 'session': return args.markdown ? harness.transcript(session(args.id)) : session(args.id);
       case 'session-stop': return { stopped: harness.stop(args.id) };
       case 'session-rm': await harness.remove(args.id, { sandbox: !!args.sandbox }); return { removed: args.id };
+      case 'models': await this.models.refresh(!!args.refresh); return this.models.list(args.engine);
       case 'settings': return settings.all(args.bot || this.bot().name).map(x => ({ ...x, help: SCHEMA[x.key].en }));
       case 'settings-set': return { key: args.key, value: settings.set(args.key, args.value, args.bot || 'global') };
       case 'settings-reset': settings.reset(args.key, args.bot || 'global'); return { key: args.key, value: settings.get(args.key, { bot: args.bot }) };
       case 'sbx-ls': return Promise.all(sandboxes.list().map(async b => ({ ...b, netMode: sandboxes.netMode(b.id), size: await sandboxes.size(b.id), path: sandboxes.work(b.id), jobs: await sandboxes.jobs(b.id) })));
-      case 'sbx-new': return sandboxes.create({ name: args.name || '' });
+      case 'sbx-new': return sandboxes.create({ name: args.name || '', host: args.path ? { path: this.hostPaths.resolve(args.path), ro: !!args.ro } : null });
       case 'sbx-exec': return sandboxes.exec(args.id, { command: args.command, timeoutSec: args.timeout, signal: meta.signal });
       case 'sbx-shell': return { argv: await sandboxes.shellArgv(args.id) };
       case 'sbx-logs': return { log: await sandboxes.jobLogs(args.id, args.name, args.lines) };

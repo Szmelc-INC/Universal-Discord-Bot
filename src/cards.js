@@ -14,7 +14,7 @@ function live(run, { L, color, showActivity }) {
   if (tail.length > 1500) tail = `…${tail.slice(-1500)}`;
   return card([
     text(`### ${head} · ${clip(plain(s.title), 90)}`),
-    small(`${code(s.id)} · ${v.model || run.model} · ${run.effort} · <t:${Math.floor(v.at / 1000)}:R>`),
+    small(`${code(s.id)} · ${v.model || run.model}${/^wrapi:/.test(run.model) ? '' : ` · ${run.effort}`} · <t:${Math.floor(v.at / 1000)}:R>`),
     showActivity && v.tools.length > 0 && small(`${v.tools.length > 6 ? `… +${v.tools.length - 6}\n` : ''}${activity(v.tools, 6)}`),
     tail && sep(),
     tail && text(balance(tail)),
@@ -53,6 +53,7 @@ function answer(run, { L, color, danger, muted, maxCards }) {
       partial && sep(),
       partial && text(balance(clip(partial, 2000))),
       sep(), foot, ...controls(s, L),
+      !stopped && turn.engine === 'wrapi' && row(button(L('Try again with Claude Sonnet', 'Spróbuj jeszcze raz z Claude Sonnet'), `session:retryas:${s.id}:sonnet`)),
     ], { color: stopped ? muted : danger })];
   }
   const chunks = ui.splitMarkdown(turn.answer || L('(no text)', '(brak tekstu)'));

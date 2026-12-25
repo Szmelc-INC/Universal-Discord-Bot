@@ -3,6 +3,8 @@
 // for resource limits and host-side visibility.
 //
 //   <root>/<id>/work    read-write inside; the project files, plain files on the host
+//                       (or meta.host.path: a real directory chosen by the owner)
+//   <root>/<id>/home    $HOME inside: caches, tools, scratch files
 //   <root>/<id>/inbox   read-only inside; attachments, written by the bot
 //   <root>/<id>/meta.json  never visible inside
 //
@@ -20,6 +22,7 @@ const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 const { writeJson, newId, ID_RE } = require('./store');
 const egress = require('./egress');
+const { overlap, SECRETS, NOT_SECRET } = require('./hostpath');
 
 const PROXY_PORT = 3128;
 const MAX_OUTPUT = 256 * 1024;
@@ -29,7 +32,7 @@ const DENY_MS = 10 * 60e3;
 
 function run(file, args, { timeout = 20000 } = {}) {
   return new Promise(resolve => {
-    execFile(file, args, { timeout, maxBuffer: 4 << 20, encoding: 'utf8' }, (err, stdout, stderr) => resolve({ code: err ? (err.code ?? 1) : 0, stdout, stderr }));
+    execFile(file, args, { timeout, maxBuffer: 4 << 20, encoding: 'utf8' }, (err, stdout, stderr) => resolve({ code: err ? (err.code ?? 1) : 0, killed: !!err?.killed, stdout, stderr }));
   });
 }
 const systemctl = (...a) => run('/usr/bin/systemctl', ['--user', ...a]);
@@ -50,16 +53,30 @@ class SandboxManager {
     if (!ID_RE.test(String(id))) throw new Error(`bad sandbox id ${JSON.stringify(id)}`);
     return path.join(this.root, id);
   }
-  work(id) { return path.join(this.dir(id), 'work'); }
+  work(id) { return this.host(id)?.path || path.join(this.dir(id), 'work'); }
+  home(id) { return path.join(this.dir(id), 'home'); }
+  host(id) { return this.meta(id).host || null; }
   inbox(id) { return path.join(this.dir(id), 'inbox'); }
   runDir(id) { this.dir(id); return path.join(this.runRoot, id); }
 
-  create({ name = '', bot = null } = {}) {
+  // host: { path, ro }, path already checked by src/hostpath.js. A directory
+  // has one sandbox: asking for it again returns that one. Overlapping ones are
+  // refused, because code in the outer could swap the inner for a symlink.
+  create({ name = '', bot = null, host = null } = {}) {
+    if (host) {
+      const others = this.list().filter(b => b.host);
+      const same = others.find(b => b.host.path === host.path);
+      if (same) return this.patch(same.id, { host: { ...same.host, ro: !!host.ro } });
+      const clash = others.find(b => overlap(b.host.path, host.path));
+      if (clash) throw new Error(`${host.path} overlaps ${clash.host.path}, which sandbox ${clash.id} works in`);
+      // Only a .git that was there before any sandboxed code ran can be trusted.
+      host = { path: host.path, ro: !!host.ro, git: ['isDirectory', 'isFile'].some(f => fs.lstatSync(path.join(host.path, '.git'), { throwIfNoEntry: false })?.[f]()) };
+    }
     let id;
     do id = newId('b'); while (fs.existsSync(this.dir(id)));
-    for (const d of [this.work(id), this.inbox(id)]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    for (const d of ['work', 'inbox', 'home']) fs.mkdirSync(path.join(this.dir(id), d), { recursive: true, mode: 0o700 });
     const now = new Date().toISOString();
-    const meta = { id, name: String(name).slice(0, 60), bot, createdAt: now, lastUsedAt: now, netMode: null, netAllow: [], jobs: {} };
+    const meta = { id, name: String(name).slice(0, 60), bot, createdAt: now, lastUsedAt: now, netMode: null, netAllow: [], jobs: {}, ...(host && { host }) };
     this.save(meta);
     return meta;
   }
@@ -82,6 +99,7 @@ class SandboxManager {
 
   // Bytes on disk, or null when it takes too long (panels must answer in 3 s).
   async size(id, timeout = 1500) {
+    if (this.host(id)) return null; // the owner's directory, not ours to count
     const r = await run('/usr/bin/du', ['-s', '--block-size=1K', '--', this.work(id)], { timeout });
     return r.code === 0 ? Number(r.stdout.split('\t')[0]) * 1024 : null;
   }
@@ -99,14 +117,17 @@ class SandboxManager {
       passwd: `sandbox:x:${uid}:${gid}:sandbox:/:/usr/bin/bash\nnobody:x:65534:65534:nobody:/:/usr/bin/nologin\n`,
       group: `sandbox:x:${gid}:\nnobody:x:65534:\n`,
       hosts: '127.0.0.1 localhost\n::1 localhost\n',
+      empty: '', // stands in for masked files
       'nsswitch.conf': 'passwd: files\ngroup: files\nhosts: files\n',
     };
     for (const [n, text] of Object.entries(files)) fs.writeFileSync(path.join(this.etc, n), text, { mode: 0o644 });
   }
 
-  _bwrap(id, { network = false, interactive = false } = {}) {
+  async _bwrap(id, { network = false, interactive = false } = {}) {
+    const { host } = this.meta(id);
     const work = this.work(id);
-    const home = path.join(work, '.home');
+    const home = this.home(id);
+    fs.mkdirSync(home, { recursive: true, mode: 0o700 }); // sandboxes made before 0.3
     const proxy = `http://127.0.0.1:${PROXY_PORT}`;
     const env = {
       HOME: home, USER: 'sandbox', LOGNAME: 'sandbox', SHELL: '/usr/bin/bash', LANG: 'C.UTF-8', TERM: 'xterm-256color', TMPDIR: '/tmp',
@@ -126,8 +147,28 @@ class SandboxManager {
     for (const f of ['/etc/ssl', '/etc/ca-certificates', '/etc/ld.so.cache', '/etc/localtime', '/etc/fonts']) a.push('--ro-bind-try', f, f);
     a.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp');
     for (const m of this.mounts) a.push('--ro-bind-try', m, m);
-    a.push('--bind', work, work, '--ro-bind', this.inbox(id), this.inbox(id), '--chdir', work, '--');
+    if (host && fs.realpathSync(work) !== work) throw new Error(`${work} has moved`);
+    a.push(host?.ro ? '--ro-bind' : '--bind', work, work);
+    // Hooks and config in .git would run on the host at the owner's next git command.
+    if (host?.git) a.push('--ro-bind', path.join(work, '.git'), path.join(work, '.git'));
+    if (host) for (const f of await this._secrets(id, work)) a.push('--ro-bind', path.join(this.etc, 'empty'), f);
+    a.push('--bind', home, home, '--ro-bind', this.inbox(id), this.inbox(id), '--chdir', work, '--');
     return a;
+  }
+
+  // Files in a host directory that probably hold secrets; they look empty inside.
+  async _secrets(id, dir) {
+    const l = this._state(id);
+    if (!l.secrets || Date.now() - l.secrets.at > 20e3) {
+      const any = names => names.flatMap((n, i) => (i ? ['-o', '-name', n] : ['-name', n]));
+      const r = await run('/usr/bin/find', [dir, '-xdev', '-maxdepth', '7', '-type', 'd', '(', ...any(['node_modules', '.git', '.venv', 'target', '__pycache__']), ')', '-prune', '-o',
+        '-type', 'f', '(', ...any(SECRETS), ')', '!', '(', ...any(NOT_SECRET), ')', '-print0'], { timeout: 10000 });
+      if (r.killed) throw new Error(`${dir} is too large to check for secrets; choose a smaller directory`);
+      const files = r.stdout.split('\0').filter(Boolean);
+      if (files.length > 500) throw new Error(`${dir}: more than 500 files look like secrets; choose a smaller directory`);
+      l.secrets = { at: Date.now(), files };
+    }
+    return l.secrets.files.filter(f => fs.lstatSync(f, { throwIfNoEntry: false })?.isFile());
   }
 
   _slice(id) { return `agentbot-${id}.slice`; }
@@ -184,18 +225,22 @@ class SandboxManager {
     return (l.starting ||= this._start(id, l).finally(() => { l.starting = null; }));
   }
 
-  async _start(id, l) {
-    const meta = this.meta(id);
+  async _limits(id, meta) {
     const st = fs.statfsSync(this.root);
     if (st.bavail * st.bsize < MIN_FREE) throw new Error('less than 3 GiB of free disk space; refusing to run');
-    await this._openProxy(id);
-    l.pid = await this._holderPid(id);
-    if (l.pid) return l.pid;
     const slice = this._slice(id);
     await systemctl('start', slice);
     const lim = await systemctl('set-property', '--runtime', slice, `MemoryMax=${this.opt('memoryMb', meta)}M`, 'MemorySwapMax=512M',
       `CPUQuota=${this.opt('cpuPct', meta)}%`, `TasksMax=${this.opt('tasksMax', meta)}`);
     if (lim.code !== 0) throw new Error(`cannot set resource limits: ${lim.stderr.trim()}`);
+  }
+
+  async _start(id, l) {
+    const meta = this.meta(id);
+    await this._openProxy(id);
+    l.pid = await this._holderPid(id);
+    if (l.pid) return l.pid;
+    await this._limits(id, meta);
     const rd = this.runDir(id);
     const r = await run('/usr/bin/systemd-run', [...this._unitArgs(id, `agentbot-${id}-net`), '--', '/usr/bin/bwrap',
       '--unshare-user', '--unshare-net', '--unshare-ipc', '--die-with-parent', '--clearenv', '--ro-bind', '/usr', '/usr',
@@ -229,7 +274,7 @@ class SandboxManager {
       const ns = await this._ns(id);
       const unit = `agentbot-${id}-x${newId('x').slice(1)}`;
       const args = [...this._unitArgs(id, unit, '-p', 'OOMPolicy=continue', '-p', `RuntimeMaxSec=${limit + 5}`), '--pipe', '--wait', '--',
-        ...ns, ...this._bwrap(id, { network: true }), '/usr/bin/bash', '-c', `mkdir -p "$HOME"; ${command}`];
+        ...ns, ...(await this._bwrap(id, { network: true })), '/usr/bin/bash', '-c', command];
       return await this._collect(args, { unit, limit, signal, onOutput });
     } finally {
       l.active--;
@@ -266,11 +311,38 @@ class SandboxManager {
     });
   }
 
+  // Runs a trusted program of ours ON THE HOST, but inside the sandbox's slice:
+  // same limits, same Stop. Used for `wrapi agent`, which confines itself.
+  async hostUnit(id, argv, { stdin = '', onLine, signal } = {}) {
+    const meta = this.patch(id, { lastUsedAt: new Date().toISOString() });
+    await this._limits(id, meta);
+    if (signal?.aborted) return { code: 1, stderr: 'aborted' };
+    const unit = `agentbot-${id}-w${newId('x').slice(1)}`;
+    return new Promise((resolve, reject) => {
+      const child = spawn('/usr/bin/systemd-run', [...this._unitArgs(id, unit), '--pipe', '--wait', '--', ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let buf = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', d => {
+        buf += d;
+        for (let nl; (nl = buf.indexOf('\n')) >= 0; buf = buf.slice(nl + 1)) onLine?.(buf.slice(0, nl));
+      });
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', d => { stderr = (stderr + d).slice(-4000); });
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdin);
+      const stop = () => systemctl('stop', `${unit}.service`);
+      signal?.addEventListener('abort', stop, { once: true });
+      child.once('error', reject);
+      child.once('close', code => { signal?.removeEventListener('abort', stop); if (buf.trim()) onLine?.(buf); resolve({ code, stderr }); });
+    });
+  }
+
   // argv for an interactive shell; run by the host CLI in the user's terminal.
   async shellArgv(id) {
     const ns = await this._ns(id);
     return ['/usr/bin/systemd-run', ...this._unitArgs(id, `agentbot-${id}-x${newId('x').slice(1)}`), '--pty', '--wait', '--',
-      ...ns, ...this._bwrap(id, { network: true, interactive: true }), '/usr/bin/bash', '--noprofile', '--norc', '-i'];
+      ...ns, ...(await this._bwrap(id, { network: true, interactive: true })), '/usr/bin/bash', '--noprofile', '--norc', '-i'];
   }
 
   async startJob(id, { name, command, port }) {
@@ -279,7 +351,7 @@ class SandboxManager {
     if ((await this.jobs(id)).some(j => j.name === name && j.active)) throw new Error(`job ${name} is already running`);
     const ns = await this._ns(id);
     const r = await run('/usr/bin/systemd-run', [...this._unitArgs(id, `agentbot-${id}-j${name}`, '-p', 'LogRateLimitBurst=2000'), '--',
-      ...ns, ...this._bwrap(id, { network: true }), '/usr/bin/bash', '-c', `mkdir -p "$HOME"; ${command}`]);
+      ...ns, ...(await this._bwrap(id, { network: true })), '/usr/bin/bash', '-c', command]);
     if (r.code !== 0) throw new Error(`job did not start: ${r.stderr.trim()}`);
     const meta = this.meta(id);
     meta.jobs[name] = { command, startedAt: new Date().toISOString(), port: null };
@@ -344,10 +416,10 @@ class SandboxManager {
 
   // ---- files (always from inside the namespace) --------------------------------
 
-  _fs(id, argv, { stdin, max = 8 << 20, timeout = 15000 } = {}) {
-    this.meta(id);
+  async _fs(id, argv, { stdin, max = 8 << 20, timeout = 15000 } = {}) {
+    const ns = await this._bwrap(id);
     return new Promise((resolve, reject) => {
-      const child = spawn('/usr/bin/bwrap', [...this._bwrap(id), ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn('/usr/bin/bwrap', [...ns, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
       const out = [];
       let n = 0;
       let err = '';
@@ -447,7 +519,7 @@ class SandboxManager {
     this.live.delete(id);
     // Go caches and the like are read-only; make them deletable first.
     await run('/usr/bin/chmod', ['-R', 'u+rwX', '--', this.dir(id)], { timeout: 60000 });
-    fs.rmSync(this.dir(id), { recursive: true, force: true });
+    fs.rmSync(this.dir(id), { recursive: true, force: true }); // a host directory is elsewhere and stays
     fs.rmSync(this.runDir(id), { recursive: true, force: true });
   }
 

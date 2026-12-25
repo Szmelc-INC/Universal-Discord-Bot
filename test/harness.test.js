@@ -105,6 +105,7 @@ test('DM starts a session, reply continues it with a cleared context', async () 
   assert.match(seen[1].history(1), /first task/);
 
   app.settings.set('continueMode', 'resume');
+  assert.equal(app.sessions.get(a.s.id).turns[1].engine, 'claude');
   await (await app.harness.submit({ surface: surface(), prompt: 'third', sessionId: a.s.id })).done;
   assert.equal(seen[2].resume, 'sdk-2');
   assert.equal(seen[2].prompt, 'third');
@@ -229,6 +230,28 @@ test('budget guard asks first', async () => {
   assert.equal(ran, 0);
 });
 
+test('web AIs on a host directory need consent once; engine switch never resumes', async () => {
+  const seen = [];
+  const { app, log, surface } = setup(async run => { seen.push(run); return { ok: true, text: 'x', sdkSessionId: run.model.startsWith('wrapi') ? null : 'sdk' }; }, { continueMode: 'resume' });
+  const proj = path.join(TMP, 'consent'); fs.mkdirSync(proj, { recursive: true });
+  app.harness.hostPaths = { resolve: p => p };
+  const answer = async v => { const e = await until(() => { const x = log.findLast(l => l.op === 'post' && buttonId(l.p, /:yes$/)); return x && app.harness.pending.has(buttonId(x.p, /:yes$/).split(':')[2]) && x; }); app.harness.answer(buttonId(e.p, /:yes$/).split(':')[2], { value: v }); };
+  const no = await app.harness.submit({ surface: surface(), prompt: 'a', hostPath: proj, overrides: { model: 'wrapi:auto' } });
+  await answer('no');
+  assert.equal((await no.done).status, 'stopped');
+  assert.equal(seen.length, 0);
+  const yes = await app.harness.submit({ surface: surface(), prompt: 'b', hostPath: proj, hostAccess: 'read-only', overrides: { model: 'wrapi:auto' } });
+  await answer('yes');
+  await yes.done;
+  assert.equal(yes.s.sandboxId, no.s.sandboxId, 'same directory, same sandbox');
+  assert.equal(seen[0].work, proj);
+  assert.equal(seen[0].readOnly, true);
+  await (await app.harness.submit({ surface: surface(), prompt: 'c', sessionId: yes.s.id, overrides: { model: 'opus' } })).done; // not asked: Claude
+  await (await app.harness.submit({ surface: surface(), prompt: 'd', sessionId: yes.s.id })).done;
+  assert.deepEqual(seen.map(r => r.resume), [null, null, 'sdk']);
+  assert.doesNotMatch((await (async () => { await (await app.harness.submit({ surface: surface(), prompt: 'e', sessionId: yes.s.id, overrides: { model: 'wrapi:auto' } })).done; return seen.at(-1).prompt; })()), /history tool/);
+});
+
 test('every panel is a valid Components V2 payload, in both languages', async () => {
   const { app, surface } = setup(async () => ({ ok: true, text: 'x' }));
   app.sandboxes.size = async () => 1234;
@@ -240,7 +263,7 @@ test('every panel is a valid Components V2 payload, in both languages', async ()
   for (let i = 0; i < 9; i++) app.sessions.create({ bot: 'opus', sandboxId: s.sandboxId, title: `t${i}` });
   for (const locale of ['en', 'pl']) {
     app.settings.set('locale', locale);
-    const ids = ['session:list:0', 'session:list:1', `session:open:${s.id}`, `session:del:${s.id}`, `session:export:${s.id}`, 'sandbox:list:0', `sandbox:open:${s.sandboxId}`, `sandbox:del:${s.sandboxId}`, 'status:refresh',
+    const ids = ['session:list:0', 'session:list:1', `session:open:${s.id}`, `session:models:${s.id}`, `session:del:${s.id}`, `session:export:${s.id}`, 'sandbox:list:0', `sandbox:open:${s.sandboxId}`, `sandbox:del:${s.sandboxId}`, 'status:refresh',
       ...['agent', 'tools', 'sandbox', 'ui'].map(g => `config:g:${g}:bot`)];
     for (const id of ids) {
       const i = interaction(id);

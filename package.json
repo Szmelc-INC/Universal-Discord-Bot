@@ -1,6 +1,6 @@
 {
   "name": "agent-bot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Discord-based agent harness: Claude sessions by DM, interactive cards, rootless sandboxes, host CLI",
   "main": "main.js",
   "license": "MIT",

@@ -41,7 +41,7 @@ are in `src/ui.js`; `ctx.L('English', 'Polski')` picks the interface language.
 
 `ctx` gives the module the following:
 - `bot` (name of the bot this instance runs in; every bot loads its own copy), `L`, `surface(channelId)`;
-- `app`, `harness`, `sessions`, `sandboxes`, `settings` (shared by all bots);
+- `app`, `harness`, `sessions`, `sandboxes`, `settings`, `models`, `hostPaths` (shared by all bots);
 - `name`, `client` (getter), `config`, `policy`, `inbox`, `log(...)`, `dataDir`;
 - `core`:
   - `send`, `read`, `react`, `thread`, `resolveTarget`;
