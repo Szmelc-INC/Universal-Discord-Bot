@@ -8,7 +8,7 @@ const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 module.exports = {
   name: '__NAME__',
   description: 'TODO: describe __NAME__',
-  ownerOnly: true,
+  // Owner only unless listed here: access: { commands: { __NAME__: 'chat' } }
 
   // Slash command, registered on allowlisted guilds only.
   data: new SlashCommandBuilder()

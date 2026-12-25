@@ -28,11 +28,12 @@ const usageLine = (turn, L) => [
   turn.mode !== 'new' && turn.mode,
 ].filter(Boolean).join(' · ');
 
-function controls(s, L) {
+// guest: only buttons this person can use on their own session.
+function controls(s, L, guest) {
   return [
     row(
       button(L('Continue', 'Kontynuuj'), `session:cont:${s.id}`, 'primary'),
-      button(L('Files', 'Pliki'), `sandbox:files:${s.sandboxId}`),
+      (!guest || guest.can('sandbox.write')) && button(L('Files', 'Pliki'), `sandbox:files:${s.sandboxId}`),
       button(L('Retry', 'Ponów'), `session:retry:${s.id}`),
       button(L('Session', 'Sesja'), `session:open:${s.id}`),
     ),
@@ -42,6 +43,7 @@ function controls(s, L) {
 // The finished answer as one or more payloads.
 function answer(run, { L, color, danger, muted, maxCards }) {
   const { s, turn } = run;
+  const guest = run.guest ? run.actor : null;
   const foot = small(`${code(s.id)} · ${usageLine(turn, L)}`);
   if (turn.status !== 'done') {
     const stopped = turn.status === 'stopped';
@@ -52,8 +54,8 @@ function answer(run, { L, color, danger, muted, maxCards }) {
       !stopped && why && text(clip(plain(why), 1200)),
       partial && sep(),
       partial && text(balance(clip(partial, 2000))),
-      sep(), foot, ...controls(s, L),
-      !stopped && turn.engine === 'wrapi' && row(button(L('Try again with Claude Sonnet', 'Spróbuj jeszcze raz z Claude Sonnet'), `session:retryas:${s.id}:sonnet`)),
+      sep(), foot, ...controls(s, L, guest),
+      !stopped && turn.engine === 'wrapi' && (!guest || guest.can('models.claude')) && row(button(L('Try again with Claude Sonnet', 'Spróbuj jeszcze raz z Claude Sonnet'), `session:retryas:${s.id}:sonnet`)),
     ], { color: stopped ? muted : danger })];
   }
   const chunks = ui.splitMarkdown(turn.answer || L('(no text)', '(brak tekstu)'));
@@ -65,7 +67,7 @@ function answer(run, { L, color, danger, muted, maxCards }) {
       text(c),
       last && cut && small(L('Shortened here; the full answer is attached.', 'Tu skrócone; pełna odpowiedź w załączniku.')),
       last && cut && ui.file(`answer-${s.id}-${turn.n}.md`),
-      last && sep(), last && foot, ...(last ? controls(s, L) : []),
+      last && sep(), last && foot, ...(last ? controls(s, L, guest) : []),
     ], { color, files: last && cut ? [{ name: `answer-${s.id}-${turn.n}.md`, attachment: Buffer.from(turn.answer) }] : undefined });
   });
 }

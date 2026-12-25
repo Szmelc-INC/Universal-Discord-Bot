@@ -1,9 +1,11 @@
 'use strict';
 // Sandboxes from Discord: /run executes a snippet right away, /sandbox manages
-// files, jobs, network mode and lifetime.
+// files, jobs, network mode and lifetime. Guests: only their own boxes
+// (harness.ownBox), no host paths, no say about the network.
 const path = require('node:path');
 const ui = require('../src/ui');
 const { tilde } = require('../src/hostpath');
+const { Refusal, publicMessage } = require('../src/policy');
 
 const { text, small, sep, row, button, option, select, card, show, desc, code, plain, clip, fence, ago, bytes } = ui;
 const PAGE = 6;
@@ -14,20 +16,24 @@ const LANGS = {
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 const MAX_UPLOAD = 10 << 20;
 
-const runs = new Map(); // key -> { id, lang, src, output, ctl }
-const navs = new Map(); // key -> { id, dir, entries }
+const runs = new Map(); // key -> { by, guest, id, lang, src, output, ctl }
+const navs = new Map(); // key -> { by, guest, id, dir, entries }
 let seq = 0;
-function remember(map, value) {
+function remember(map, actor, value) {
   const key = `${Date.now().toString(36)}${(seq++).toString(36)}`;
-  map.set(key, value);
-  while (map.size > 200) map.delete(map.keys().next().value);
+  map.set(key, { ...value, by: actor.id, guest: !actor.owner });
+  // Old panels expire, those of guests first.
+  while (map.size > 200) map.delete([...map].find(([, v]) => v.guest)?.[0] ?? map.keys().next().value);
   return key;
 }
-function recall(ctx, map, key) {
+function recall(i, ctx, map, key) {
+  const actor = ctx.actor(i);
   const v = map.get(key);
-  if (!v) throw new Error(ctx.L('This panel is too old. Open it again.', 'Ten panel jest za stary. Otwórz go ponownie.'));
+  if (!v || !(actor.owner || v.by === actor.id)) throw new Refusal(ctx.L('This panel is too old. Open it again.', 'Ten panel jest za stary. Otwórz go ponownie.'));
   return v;
 }
+const own = (i, ctx, id) => ctx.harness.ownBox(ctx.actor(i), id);
+const can = (actor, cap) => actor.owner || actor.can(cap);
 const colorOf = ctx => ctx.settings.get('accentColor', { bot: ctx.bot });
 
 function codeModal(ctx, id, { lang = 'python', src } = {}) {
@@ -37,7 +43,7 @@ function codeModal(ctx, id, { lang = 'python', src } = {}) {
     ui.field(L('Code', 'Kod'), ui.input('src', { long: true, value: src }), id === '-' ? 'sandbox scratch' : `sandbox ${id}`));
 }
 
-function resultCard(ctx, key, r, state) {
+function resultCard(ctx, actor, key, r, state) {
   const { L } = ctx;
   const head = state ? L('Running…', 'Działa…') : r.res.aborted ? L('Stopped', 'Zatrzymano') : r.res.timedOut ? 'Timeout' : r.res.code === 0 ? 'OK' : `exit ${r.res.code}`;
   const out = r.res?.output.trimEnd() ?? '';
@@ -50,73 +56,98 @@ function resultCard(ctx, key, r, state) {
     !state && text(fence(long ? `${out.slice(0, 800)}\n[...]\n${out.slice(-1500)}` : out || L('(no output)', '(brak wyjścia)'))),
     !state && long && ui.file(name),
     state ? row(button(L('Stop', 'Zatrzymaj'), `sandbox:kill:${key}`, 'danger'))
-      : row(button(L('Run again', 'Jeszcze raz'), `sandbox:again:${key}`, 'primary'), button(L('Edit', 'Edytuj'), `sandbox:edit:${key}`), button(L('Files', 'Pliki'), `sandbox:files:${r.id}`), button(L('Ask the agent', 'Zapytaj agenta'), `sandbox:ask:${key}`)),
+      : row(button(L('Run again', 'Jeszcze raz'), `sandbox:again:${key}`, 'primary'), button(L('Edit', 'Edytuj'), `sandbox:edit:${key}`), can(actor, 'sandbox.write') && button(L('Files', 'Pliki'), `sandbox:files:${r.id}`), button(L('Ask the agent', 'Zapytaj agenta'), `sandbox:ask:${key}`)),
   ], { color: !state && r.res.code !== 0 ? ctx.settings.get('dangerColor', { bot: ctx.bot }) : colorOf(ctx), files: !state && long ? [{ name, attachment: Buffer.from(out) }] : undefined });
 }
 
+// In a guest's box only /tmp is sure to be writable, and it is new for every
+// command, so the source travels inside the command itself.
+const inline = (cmd, ext, src) => { const f = `/tmp/main.${ext}`; return `echo ${Buffer.from(src).toString('base64')} | base64 -d > ${f} && ${cmd(f)}`; };
+
 async function runCode(i, ctx, { id, lang, src }) {
-  if (!LANGS[lang]) throw new Error('unknown language');
-  const box = id === '-' ? ctx.sandboxes.scratch() : ctx.sandboxes.meta(id);
+  const { harness, sandboxes } = ctx;
+  const actor = ctx.actor(i);
+  if (!Object.hasOwn(LANGS, lang)) throw new Error('unknown language');
+  if (!actor.owner && src.length > actor.limits.promptChars) throw new Refusal(`${ctx.L('Too long. Your limit', 'Za długie. Twój limit')}: ${actor.limits.promptChars}`);
+  harness.room(actor, true);
+  const box = id !== '-' ? own(i, ctx, id) : actor.owner ? sandboxes.scratch() : await harness.guestBox(actor, 'scratch', { reuse: true });
   const r = { id: box.id, lang, src, ctl: new AbortController() };
-  const key = remember(runs, r);
-  await i.reply(resultCard(ctx, key, r, true));
+  const key = remember(runs, actor, r);
+  const kept = runs.get(key);
+  await i.reply(resultCard(ctx, actor, key, r, true));
   const [ext, cmd] = LANGS[lang];
-  const file = path.join(ctx.sandboxes.home(box.id), '.run', `main.${ext}`); // not among the project's files
   try {
-    await ctx.sandboxes.writeFile(box.id, file, src);
-    r.res = await ctx.sandboxes.exec(box.id, { command: cmd(file), signal: r.ctl.signal });
-  } catch (e) { r.res = { code: 1, output: e.message, ms: 0 }; }
+    let command;
+    if (box.owner) command = inline(cmd, ext, src);
+    else {
+      const file = path.join(sandboxes.home(box.id), '.run', `main.${ext}`); // not among the project's files
+      await sandboxes.writeFile(box.id, file, src);
+      command = cmd(file);
+    }
+    r.res = await harness.exec(actor, box.id, { command, signal: r.ctl.signal });
+  } catch (e) {
+    ctx.log(`/run in ${box.id}: ${e.message}`);
+    r.res = { code: 1, output: publicMessage(e, actor, ctx.L), ms: 0 };
+  }
+  kept.res = r.res;
   // The interaction token lives 15 minutes; the message itself is ours.
   const msg = await i.fetchReply().catch(() => null);
-  const payload = resultCard(ctx, key, r, false);
-  await i.editReply(payload).catch(async () => (await ctx.surface(i.channelId)).edit(msg.id, payload));
+  const payload = resultCard(ctx, actor, key, r, false);
+  await i.editReply(payload).catch(async () => (await ctx.surface(i.channelId, actor)).edit(msg.id, payload));
 }
 
-async function panel(ctx, id) {
+async function panel(i, ctx, id) {
   const { L } = ctx;
-  const b = ctx.sandboxes.meta(id);
+  const actor = ctx.actor(i);
+  const b = own(i, ctx, id);
+  const hosted = !b.owner; // the owner's kind: on this machine, with ports and network modes
   const [size, jobs] = [await ctx.sandboxes.size(id), await ctx.sandboxes.jobs(id)];
-  const live = ctx.sandboxes.live.get(id);
-  const mode = ctx.sandboxes.netMode(id);
+  const live = hosted ? ctx.sandboxes.live?.get(id) : null;
+  const running = hosted ? !!live?.pid : !!ctx.sandboxes.list({ owner: b.owner }).find(x => x.id === id)?.running;
+  const mode = hosted && ctx.sandboxes.netMode(id);
   const net = (live?.netLog || []).slice(-5).map(e => `${e.ok ? '✓' : '✕'} ${e.host}${e.ok ? '' : ` (${e.why})`}`).join('\n');
   return card([
     text(`### ${plain(b.name) || 'Sandbox'}`),
     b.host && text(`**${L('Host directory', 'Katalog na hoście')}** ${code(tilde(b.host.path), 200)}${b.host.ro ? ` · ${L('read-only', 'tylko odczyt')}` : ''}`),
-    small(`${code(id)} · ${live?.pid ? L('running', 'działa') : L('stopped', 'zatrzymany')} ${b.host ? '' : ` · ${bytes(size)}`} · ${ago(b.lastUsedAt)}${b.host ? '' : `\n${code(ctx.sandboxes.work(id), 180)}`}`),
-    jobs.length > 0 && text(jobs.slice(-6).map(j => `${j.active ? '▸' : '·'} **${j.name}** ${code(j.command, 80)}${j.port ? ` → http://127.0.0.1:${j.port}` : ''}`).join('\n')),
+    small(`${code(id)} · ${running ? L('running', 'działa') : L('stopped', 'zatrzymany')} ${b.host ? '' : ` · ${bytes(size)}`} · ${ago(b.lastUsedAt)}${hosted && !b.host ? `\n${code(ctx.sandboxes.work(id), 180)}` : ''}${actor.owner && !hosted ? `\n${L('Guest', 'Gość')} ${code(b.owner)}` : ''}`),
+    jobs.length > 0 && text(jobs.slice(-6).map(j => `${j.active ? '▸' : '·'} **${j.name}** ${code(j.command, 80)}${j.port && hosted ? ` → http://127.0.0.1:${j.port}` : ''}`).join('\n')),
     net && text(fence(clip(net, 600))),
     sep(),
-    select(`sandbox:net:${id}`, L('Network', 'Sieć'), [
+    hosted && select(`sandbox:net:${id}`, L('Network', 'Sieć'), [
       option(L('Network: off', 'Sieć: wyłączona'), 'off', undefined, { default: mode === 'off' }),
       option(L('Network: ask for new domains', 'Sieć: pytaj o nowe domeny'), 'ask', undefined, { default: mode === 'ask' }),
       option(L('Network: any public host', 'Sieć: każdy publiczny host'), 'open', undefined, { default: mode === 'open' }),
     ]),
-    jobs.length > 0 && select(`sandbox:job:${id}`, L('Job log…', 'Log zadania…'), jobs.slice(-25).map(j => option(j.name, j.name, j.command))),
-    row(button(L('Run code', 'Uruchom kod'), `sandbox:runm:${id}`, 'primary'), button(L('Files', 'Pliki'), `sandbox:files:${id}`), button(L('New session here', 'Nowa sesja tutaj'), `sandbox:sess:${id}`),
-      button(L('Stop', 'Zatrzymaj'), `sandbox:stop:${id}`, 'secondary', { disabled: !live?.pid }), button(L('Delete', 'Usuń'), `sandbox:del:${id}`, 'danger')),
+    jobs.length > 0 && can(actor, 'jobs') && select(`sandbox:job:${id}`, L('Job log…', 'Log zadania…'), jobs.slice(-25).map(j => option(j.name, j.name, j.command))),
+    row(can(actor, 'run') && button(L('Run code', 'Uruchom kod'), `sandbox:runm:${id}`, 'primary'), button(L('Files', 'Pliki'), `sandbox:files:${id}`), button(L('New session here', 'Nowa sesja tutaj'), `sandbox:sess:${id}`),
+      button(L('Stop', 'Zatrzymaj'), `sandbox:stop:${id}`, 'secondary', { disabled: !running }), button(L('Delete', 'Usuń'), `sandbox:del:${id}`, 'danger')),
     row(button(L('All sandboxes', 'Wszystkie sandboxy'), 'sandbox:list:0')),
-    small(`${L('On the host', 'Na hoście')}: ${code(`agentbot sbx shell ${id}`)}`),
+    hosted && small(`${L('On the host', 'Na hoście')}: ${code(`agentbot sbx shell ${id}`)}`),
   ], { color: colorOf(ctx) });
 }
 
-function list(ctx, page = 0) {
+// The owner sees everything, their own first.
+const visible = (ctx, actor) => (actor.owner ? ctx.sandboxes.list().sort((a, b) => !!a.owner - !!b.owner) : ctx.sandboxes.list({ owner: actor.id }));
+
+function list(ctx, actor, page = 0) {
   const { L } = ctx;
-  const all = ctx.sandboxes.list();
+  const all = visible(ctx, actor);
   const pages = Math.max(1, Math.ceil(all.length / PAGE));
   page = Math.min(Math.max(page, 0), pages - 1);
   return card([
     text(`### ${L('Sandboxes', 'Sandboxy')} · ${all.length}`),
-    ...all.slice(page * PAGE, page * PAGE + PAGE).map(b => ui.section(`**${clip(plain(b.name), 80) || b.id}**\n-# ${code(b.id)} · ${b.running ? L('running', 'działa') : L('stopped', 'zatrzymany')} · ${ago(b.lastUsedAt)}`, button(L('Open', 'Otwórz'), `sandbox:open:${b.id}`))),
+    ...all.slice(page * PAGE, page * PAGE + PAGE).map(b => ui.section(`**${clip(plain(b.name), 80) || b.id}**\n-# ${code(b.id)} · ${b.running ? L('running', 'działa') : L('stopped', 'zatrzymany')} · ${ago(b.lastUsedAt)}${actor.owner && b.owner ? ` · ${L('guest', 'gość')} ${code(b.owner)}` : ''}`, button(L('Open', 'Otwórz'), `sandbox:open:${b.id}`))),
     !all.length && text(L('None yet. /run creates one.', 'Jeszcze żadnego. /run utworzy pierwszy.')),
     sep(),
     row(button(L('New', 'Nowy'), 'sandbox:new', 'primary'), button('‹', `sandbox:list:${page - 1}`, 'secondary', { disabled: page === 0 }), button('›', `sandbox:list:${page + 1}:n`, 'secondary', { disabled: page >= pages - 1 })),
   ], { color: colorOf(ctx) });
 }
 
-async function browse(ctx, id, dir) {
+async function browse(i, ctx, id, dir) {
+  own(i, ctx, id);
   const { L } = ctx;
   const entries = (await ctx.sandboxes.listDir(id, dir)).slice(0, 25);
-  const key = remember(navs, { id, dir, entries });
+  const key = remember(navs, ctx.actor(i), { id, dir, entries });
   return card([
     text(`### ${L('Files', 'Pliki')} · ${code(dir === '.' ? '/' : dir, 120)}`),
     entries.length ? text(fence(entries.map(e => `${e.dir ? 'd' : '-'} ${(e.dir ? '' : bytes(e.size)).padStart(9)}  ${clip(e.name, 60)}`).join('\n'))) : text(L('Empty.', 'Pusto.')),
@@ -125,8 +156,10 @@ async function browse(ctx, id, dir) {
   ], { color: colorOf(ctx) });
 }
 
-async function fileCard(ctx, id, file) {
+async function fileCard(i, ctx, id, file) {
+  const hosted = !own(i, ctx, id).owner;
   const f = await ctx.sandboxes.readFile(id, file, { max: MAX_UPLOAD });
+  if (f.truncated && !hosted) throw new Refusal(ctx.L('Larger than 10 MB.', 'Większy niż 10 MB.'));
   if (f.truncated) throw new Error(ctx.L(`Larger than 10 MB. On the host: ${path.join(ctx.sandboxes.work(id), file)}`, `Większy niż 10 MB. Na hoście: ${path.join(ctx.sandboxes.work(id), file)}`));
   const name = path.basename(file).replace(/[^\w.-]/g, '_') || 'file';
   const isText = !IMAGE.test(name) && !f.data.subarray(0, 8000).includes(0);
@@ -139,51 +172,53 @@ async function fileCard(ctx, id, file) {
 }
 
 const actions = {
-  async list(i, ctx, page) { await show(i, list(ctx, Number(page) || 0)); },
-  async open(i, ctx, id) { await show(i, await panel(ctx, id)); },
-  async new(i, ctx) { await show(i, await panel(ctx, ctx.sandboxes.create({ bot: ctx.bot }).id)); },
-  async runm(i, ctx, id) { await i.showModal(codeModal(ctx, id)); },
+  async list(i, ctx, page) { await show(i, list(ctx, ctx.actor(i), Number(page) || 0)); },
+  async open(i, ctx, id) { await show(i, await panel(i, ctx, id)); },
+  async new(i, ctx) { await show(i, await panel(i, ctx, (await create(ctx, ctx.actor(i))).id)); },
+  async runm(i, ctx, id) { if (id !== '-') own(i, ctx, id); await i.showModal(codeModal(ctx, id)); },
   async run(i, ctx, id) { await runCode(i, ctx, { id, lang: i.fields.getStringSelectValues('lang')[0], src: i.fields.getTextInputValue('src') }); },
-  async again(i, ctx, key) { const { id, lang, src } = recall(ctx, runs, key); await runCode(i, ctx, { id, lang, src }); },
-  async edit(i, ctx, key) { const r = recall(ctx, runs, key); await i.showModal(codeModal(ctx, r.id, r)); },
-  async kill(i, ctx, key) { recall(ctx, runs, key).ctl.abort(); await i.deferUpdate(); },
+  async again(i, ctx, key) { const { id, lang, src } = recall(i, ctx, runs, key); await runCode(i, ctx, { id, lang, src }); },
+  async edit(i, ctx, key) { const r = recall(i, ctx, runs, key); await i.showModal(codeModal(ctx, r.id, r)); },
+  async kill(i, ctx, key) { recall(i, ctx, runs, key).ctl.abort(); await i.deferUpdate(); },
   async sess(i, ctx, id) {
-    ctx.sandboxes.meta(id);
+    own(i, ctx, id);
     await i.showModal(ui.modal(`sandbox:sessgo:${id}`, ctx.L('New session', 'Nowa sesja'), ui.field(ctx.L('What should be done?', 'Co zrobić?'), ui.input('prompt', { long: true }), `sandbox ${id}`)));
   },
   async sessgo(i, ctx, id) { await startSession(i, ctx, id, i.fields.getTextInputValue('prompt')); },
   async ask(i, ctx, key) {
-    recall(ctx, runs, key);
+    recall(i, ctx, runs, key);
     await i.showModal(ui.modal(`sandbox:askgo:${key}`, ctx.L('Ask about this run', 'Zapytaj o ten przebieg'), ui.field(ctx.L('Question', 'Pytanie'), ui.input('prompt', { long: true, value: ctx.L('Explain the result and fix the problem if there is one.', 'Wyjaśnij wynik i napraw problem, jeśli jakiś jest.') }))));
   },
   async askgo(i, ctx, key) {
-    const r = recall(ctx, runs, key);
+    const r = recall(i, ctx, runs, key);
     await startSession(i, ctx, r.id, i.fields.getTextInputValue('prompt'), `I ran this ${r.lang} code:\n${fence(r.src, r.lang)}\nexit code ${r.res?.code}, output:\n${fence(clip(r.res?.output || '', 1500))}`);
   },
-  async files(i, ctx, id) { await show(i, await browse(ctx, id, '.')); },
-  async up(i, ctx, key) { const n = recall(ctx, navs, key); await show(i, await browse(ctx, n.id, path.dirname(n.dir))); },
+  async files(i, ctx, id) { await show(i, await browse(i, ctx, id, '.')); },
+  async up(i, ctx, key) { const n = recall(i, ctx, navs, key); await show(i, await browse(i, ctx, n.id, path.dirname(n.dir))); },
   async pick(i, ctx, key) {
-    const n = recall(ctx, navs, key);
+    const n = recall(i, ctx, navs, key);
     const e = n.entries[Number(i.values[0])];
     const p = path.join(n.dir, e.name);
-    if (e.dir) return show(i, await browse(ctx, n.id, p));
-    return i.reply({ ...(await fileCard(ctx, n.id, p)), flags: ui.V2 | ui.EPHEMERAL });
+    if (e.dir) return show(i, await browse(i, ctx, n.id, p));
+    return i.reply({ ...(await fileCard(i, ctx, n.id, p)), flags: ui.V2 | ui.EPHEMERAL });
   },
   async net(i, ctx, id) {
     if (!['off', 'ask', 'open'].includes(i.values[0])) throw new Error('bad mode');
+    if (own(i, ctx, id).owner) throw new Error('the network of a guest\'s box follows their rights');
     ctx.sandboxes.patch(id, { netMode: i.values[0] });
-    await show(i, await panel(ctx, id));
+    await show(i, await panel(i, ctx, id));
   },
   async job(i, ctx, id) {
     const name = i.values[0];
+    own(i, ctx, id);
     const log = await ctx.sandboxes.jobLogs(id, name, 60);
     await i.reply(card([text(`### ${code(name)}`), text(fence(log.slice(-3000) || '(…)')), row(button(ctx.L('Stop job', 'Zatrzymaj zadanie'), `sandbox:jobstop:${id}:${name}`, 'danger'))], { color: colorOf(ctx), ephemeral: true }));
   },
-  async jobstop(i, ctx, id, name) { await ctx.sandboxes.stopJob(id, name); await show(i, await panel(ctx, id)); },
-  async stop(i, ctx, id) { ctx.sandboxes.meta(id); await i.deferUpdate(); await ctx.sandboxes.stop(id); await i.editReply({ ...(await panel(ctx, id)), flags: ui.V2 }); },
+  async jobstop(i, ctx, id, name) { own(i, ctx, id); await ctx.sandboxes.stopJob(id, name); await show(i, await panel(i, ctx, id)); },
+  async stop(i, ctx, id) { own(i, ctx, id); await i.deferUpdate(); await ctx.sandboxes.stop(id); await i.editReply({ ...(await panel(i, ctx, id)), flags: ui.V2 }); },
   async del(i, ctx, id) {
     const { L } = ctx;
-    const b = ctx.sandboxes.meta(id);
+    const b = own(i, ctx, id);
     const used = ctx.sessions.list({ limit: Infinity }).filter(s => s.sandboxId === id).length;
     await show(i, card([
       text(b.host ? `### ${L('Delete this sandbox?', 'Usunąć ten sandbox?')}\n${L('The files stay', 'Pliki zostają')}: ${code(tilde(b.host.path), 200)}`
@@ -193,22 +228,42 @@ const actions = {
     ], { color: ctx.settings.get('dangerColor', { bot: ctx.bot }) }));
   },
   async delok(i, ctx, id) {
-    if ([...ctx.harness.running.values()].some(r => r.s.sandboxId === id)) throw new Error(ctx.L('A session is working in it. Stop it first.', 'Pracuje w nim sesja. Najpierw ją zatrzymaj.'));
+    own(i, ctx, id);
+    if ([...ctx.harness.running.values()].some(r => r.s.sandboxId === id)) throw new Refusal(ctx.L('A session is working in it. Stop it first.', 'Pracuje w nim sesja. Najpierw ją zatrzymaj.'));
     await i.deferUpdate();
     await ctx.sandboxes.remove(id);
-    await i.editReply({ ...list(ctx), flags: ui.V2 });
+    await i.editReply({ ...list(ctx, ctx.actor(i)), flags: ui.V2 });
   },
 };
 
-async function startSession(i, ctx, id, prompt, quoted) {
-  await i.reply(card([small(`${ctx.L('New session', 'Nowa sesja')} · sandbox ${code(id)}`), text(clip(prompt, 3500))], { color: ctx.settings.get('mutedColor', { bot: ctx.bot }) }));
-  const msg = await i.fetchReply();
-  await ctx.harness.submit({ surface: await ctx.surface(i.channelId), prompt, quoted, sandboxId: id, replyTo: msg.id });
+// A box asked for by hand is a new one or none: no silent reuse as for sessions.
+function create(ctx, actor) {
+  if (actor.owner) return ctx.sandboxes.create({ bot: ctx.bot });
+  if (visible(ctx, actor).length >= actor.limits.boxes) throw new Refusal(`${ctx.L('Delete one first. Your limit', 'Najpierw usuń któryś. Twój limit')}: ${actor.limits.boxes}`);
+  return ctx.harness.guestBox(actor, '');
 }
+
+async function startSession(i, ctx, id, prompt, quoted) {
+  const actor = ctx.actor(i);
+  ctx.harness.vet(actor, { sandboxId: id, prompt });
+  ctx.harness.room(actor);
+  await i.reply(card([small(`${ctx.L('New session', 'Nowa sesja')} · sandbox ${code(id)}`), text(clip(actor.owner ? prompt : plain(prompt), 3500))], { color: ctx.settings.get('mutedColor', { bot: ctx.bot }) }));
+  const msg = await i.fetchReply();
+  await ctx.harness.submit({ actor, surface: await ctx.surface(i.channelId, actor), prompt, quoted: quoted && { text: quoted, from: actor }, sandboxId: id, replyTo: msg.id });
+}
+
+const all = (cap, ...names) => Object.fromEntries(names.map(n => [n, cap]));
 
 module.exports = {
   name: 'sandbox',
   description: 'Isolated sandboxes: run code, browse files, manage jobs and network',
+  access: {
+    commands: { run: 'run', sandbox: 'sandbox.write' },
+    components: { // net: owner only
+      ...all('run', 'runm', 'run', 'again', 'edit', 'kill'), ...all('chat', 'sess', 'sessgo', 'ask', 'askgo'), ...all('jobs', 'job', 'jobstop'),
+      ...all('sandbox.write', 'list', 'open', 'new', 'files', 'up', 'pick', 'stop', 'del', 'delok'),
+    },
+  },
   commands: [
     {
       name: 'run', ...desc('Run code in a sandbox (empty opens an editor)', 'Uruchom kod w sandboxie (puste otwiera edytor)'),
@@ -223,16 +278,17 @@ module.exports = {
 
   async execute(i, ctx) {
     const o = i.options;
-    if (i.commandName === 'sandbox') return show(i, o.getString('id') ? await panel(ctx, o.getString('id')) : list(ctx));
+    if (i.commandName === 'sandbox') return show(i, o.getString('id') ? await panel(i, ctx, o.getString('id')) : list(ctx, ctx.actor(i)));
     const id = o.getString('sandbox') || '-';
     const src = o.getString('code');
+    if (id !== '-') own(i, ctx, id);
     if (!src) return i.showModal(codeModal(ctx, id, { lang: o.getString('lang') || undefined }));
     return runCode(i, ctx, { id, lang: o.getString('lang') || 'bash', src });
   },
 
   async autocomplete(i, ctx) {
     const q = i.options.getFocused().toLowerCase();
-    await i.respond(ctx.sandboxes.list().filter(b => `${b.id} ${b.name}`.toLowerCase().includes(q)).slice(0, 25).map(b => ({ name: clip(`${b.id} · ${b.name || '-'}`, 100), value: b.id })));
+    await i.respond(visible(ctx, ctx.actor(i)).filter(b => `${b.id} ${b.name}`.toLowerCase().includes(q)).slice(0, 25).map(b => ({ name: clip(`${b.id} · ${b.name || '-'}`, 100), value: b.id })));
   },
 
   async components(i, ctx) {

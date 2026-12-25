@@ -25,10 +25,28 @@ async function panel(ctx) {
   ], { color: ctx.settings.get('accentColor', { bot: ctx.bot }) });
 }
 
+// For guests: is it up, is there a line, what are my runs doing. Nothing about
+// the machine, other people's sessions or the owner's usage.
+function shortPanel(ctx, actor) {
+  const { L } = ctx;
+  const { harness } = ctx;
+  const mine = [...harness.running.values(), ...harness.queue].filter(r => r.actor.id === actor.id);
+  const guests = [...harness.running.values()].filter(r => r.guest).length;
+  return card([
+    text(`### ${L('Status', 'Status')} · ${plain(ctx.client.user.username)}`),
+    text(`${L('Online', 'Działa')} · ${L('guest runs', 'przebiegi gości')} ${guests}/${ctx.settings.get('guestConcurrent')} · ${L('in line', 'w kolejce')} ${harness.queue.filter(r => r.guest).length}`),
+    mine.length > 0 && text(mine.map(r => `▸ ${code(r.s.id)} ${clip(plain(r.s.title), 60)} · ${r.turn.status === 'queued' ? L('queued', 'w kolejce') : `<t:${Math.floor(r.live.at / 1000)}:R>`}`).join('\n')),
+    row(button(L('Refresh', 'Odśwież'), 'status:refresh', 'primary'), actor.can('chat') && button(L('Sessions', 'Sesje'), 'session:list:0')),
+  ], { color: ctx.settings.get('accentColor', { bot: ctx.bot }) });
+}
+
+const answer = async (i, ctx) => show(i, ctx.actor(i).owner ? await panel(ctx) : shortPanel(ctx, ctx.actor(i)));
+
 module.exports = {
   name: 'status',
   description: 'Bots, runs, sandboxes and Claude usage',
   commands: [{ name: 'status', ...desc('Bots, runs, sandboxes, Claude usage', 'Boty, przebiegi, sandboxy, zużycie Claude') }],
-  async execute(i, ctx) { await show(i, await panel(ctx)); },
-  async components(i, ctx) { await show(i, await panel(ctx)); },
+  access: { commands: { status: 'status' }, components: { refresh: 'status' } },
+  execute: answer,
+  components: answer,
 };

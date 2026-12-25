@@ -6,6 +6,13 @@ class PolicyError extends Error {
   constructor(msg) { super(msg); this.code = 'EPOLICY'; }
 }
 
+// A "no" whose text is meant for the person who asked. Any other error may
+// carry host paths, so guests only learn that something went wrong.
+class Refusal extends PolicyError {
+  constructor(msg) { super(msg); this.code = 'EREFUSED'; }
+}
+const publicMessage = (e, actor, L) => (actor?.owner || e.code === 'EREFUSED' ? e.message : L('Something went wrong.', 'Coś poszło nie tak.'));
+
 function createPolicy(cfg) {
   const users = new Set(cfg.allowedUsers);
   const guilds = new Set(cfg.allowedGuilds);
@@ -22,7 +29,10 @@ function createPolicy(cfg) {
     isAllowedUser,
     isAllowedGuild,
 
-    // m: { authorId, authorBot, guildId (null for DM) }
+    // Guests are let in by src/access.js, but only where the owner is heard too.
+    acceptPlace: guildId => !guildId || isAllowedGuild(guildId),
+
+    // Owner only. m: { authorId, authorBot, guildId (null for DM) }
     acceptMessage(m) {
       if (m.authorBot) return false;
       if (!isAllowedUser(m.authorId)) return false;
@@ -53,4 +63,4 @@ function createPolicy(cfg) {
   };
 }
 
-module.exports = { createPolicy, PolicyError };
+module.exports = { createPolicy, PolicyError, Refusal, publicMessage };
