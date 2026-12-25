@@ -110,7 +110,7 @@ function unitActive() {
 }
 
 // ---- access
-const day = iso => iso.slice(0, 16).replace('T', ' ');
+const day = iso => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
 const placeOf = p => (p.channelId ? `channel:${p.channelId}` : p.guildId ? `guild:${p.guildId}` : 'dm');
 const fmtRule = r => [`${r.id}  ${r.effect.padEnd(5)} ${r.cap.padEnd(14)} ${r.who === '*' ? 'everybody (switch)' : r.who}`, r.where !== '*' && `on ${r.where}`, r.bot !== '*' && `bot ${r.bot}`, r.until && `until ${day(r.until)}`, r.note && `"${r.note}"`].filter(Boolean).join('  ');
 const fmtBan = b => [b.user, b.guildId ? `on guild:${b.guildId}` : 'everywhere', b.until ? `until ${day(b.until)}` : 'for good', b.reason && `"${b.reason}"`].filter(Boolean).join('  ');
