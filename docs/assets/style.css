@@ -120,3 +120,4 @@ dl { margin: 0; }
 footer { border-top: 1px solid var(--line); padding-block: 2rem 3rem; color: var(--muted); font-size: .9375rem; }
 footer .wrap { display: flex; flex-wrap: wrap; gap: .5rem 2rem; justify-content: space-between; }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+.facts.one > div { grid-template-columns: minmax(0, 1fr); }
