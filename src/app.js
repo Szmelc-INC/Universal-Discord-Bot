@@ -10,7 +10,6 @@ const { Bot } = require('./bot');
 const { Inbox } = require('./inbox');
 const { Settings, SCHEMA } = require('./settings');
 const { SessionStore } = require('./store');
-const { SandboxManager } = require('./sandbox');
 const { Harness } = require('./harness');
 const { runAgent } = require('./agent');
 const { runWrapi } = require('./wrapi');
@@ -24,8 +23,8 @@ const UNDER_SYSTEMD = () => process.env.AGENTBOT_SYSTEMD === '1'; // set by syst
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 class App {
-  // tokens: bot name -> token. agent: replaces the real agent in tests.
-  constructor({ config, tokens, socketPath = paths.socketPath(), agent }) {
+  // tokens: bot name -> token. agent, access, sandboxes: replace the real ones in tests.
+  constructor({ config, tokens, socketPath = paths.socketPath(), agent, access, sandboxes }) {
     this.config = config;
     this.socketPath = socketPath;
     this.startedAt = Date.now();
@@ -37,25 +36,41 @@ class App {
       claude: () => (agent ? Promise.resolve([]) : claudeModels(config.claude.bin, childEnv())), wrapi: () => (agent ? Promise.resolve([]) : wrapiSites(config.wrapi.url)),
     });
     this.sessions = new SessionStore(paths.sessionsDir());
-    this.sandboxes = new SandboxManager({
-      root: config.sandbox.root || paths.sandboxesDir(), runRoot: path.join(path.dirname(socketPath), 'sbx'),
-      settings: this.settings, mounts: config.sandbox.mounts, log,
-    });
+    this.access = access || this._access();
+    this.sandboxes = this.boxes = sandboxes?.(this) || this._boxes();
     this.budget = createBudget(config.budget.bin);
     this.harness = new Harness({
-      settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, budget: this.budget, log,
+      settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, access: this.access, ownerId: config.ownerId, budget: this.budget, log,
       models: this.models, hostPaths: this.hostPaths,
       engines: agent ? { claude: agent, wrapi: agent } : { claude: run => runAgent(run, { claudeBin: config.claude.bin, log }), wrapi: run => runWrapi(run, { bin: config.wrapi.bin, log }) },
     });
     this.harness.label = name => config.bots.find(b => b.name === name)?.label;
     this.harness.surfaceFor = (name, channelId) => this.bot(this.bots.has(name) ? name : undefined).surface(channelId);
     this.bots = new Map();
-    const shared = { inbox: this.inbox, settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, harness: this.harness, models: this.models, hostPaths: this.hostPaths, app: this };
+    const shared = { inbox: this.inbox, settings: this.settings, sessions: this.sessions, sandboxes: this.sandboxes, boxes: this.boxes, access: this.access, harness: this.harness, models: this.models, hostPaths: this.hostPaths, app: this };
     for (const cfg of config.bots.filter(b => b.enabled && tokens[b.name])) {
       this.bots.set(cfg.name, new Bot({ config, bot: cfg, token: tokens[cfg.name], shared }));
     }
     if (!this.bots.size) throw new Error('no bot has a token');
   }
+
+  // Who may do what, and where code runs. Loaded here, not at the top, so that
+  // tests can bring their own.
+  _access() {
+    const { Access } = require('./access');
+    return new Access({ file: path.join(paths.stateDir(), 'access.json'), auditFile: path.join(paths.stateDir(), 'audit.jsonl'), config: this.config });
+  }
+
+  _boxes() {
+    const { Boxes } = require('./boxes');
+    return new Boxes({
+      root: this.config.sandbox.root || paths.sandboxesDir(), runRoot: path.join(path.dirname(this.socketPath), 'sbx'),
+      settings: this.settings, mounts: this.config.sandbox.mounts, log,
+    });
+  }
+
+  // The control socket is 0600: whoever talks to it is the owner.
+  cli(bot) { return this.access.actor({ userId: this.config.ownerId, name: 'owner', bot, guildId: null, via: 'cli' }); }
 
   bot(name) {
     if (!name) return this.bots.values().next().value;
@@ -74,7 +89,11 @@ class App {
     fs.writeFileSync(paths.pidFile(), String(process.pid));
     this.models.refresh(true).catch(e => log(`[models] ${e.message}`));
     await this.sandboxes.recover();
-    this.sweeper = setInterval(() => this.sandboxes.sweep().catch(e => log(`[sandbox] sweep: ${e.message}`)), 60e3);
+    let n = 0;
+    this.sweeper = setInterval(() => {
+      this.sandboxes.sweep().catch(e => log(`[sandbox] sweep: ${e.message}`));
+      if (n++ % 10 === 0) this.harness.sweepGuests().catch(e => log(`[harness] sweep: ${e.message}`));
+    }, 60e3);
     log(`[app] ${this.bots.size} bot(s) up, control socket ${this.socketPath}`);
   }
 
@@ -142,7 +161,7 @@ class App {
         const s = args.session ? session(args.session) : null;
         const surface = await this.bot(args.bot || s?.bot).surface(args.target || s?.channelId || 'dm');
         const run = await harness.submit({
-          surface, prompt: args.prompt, sessionId: args.session, sandboxId: args.sandbox, overrides: overridesFrom(args.set), hostPath: args.path, hostAccess: args.ro ? 'read-only' : undefined,
+          actor: this.cli(surface.bot), surface, prompt: args.prompt, sessionId: args.session, sandboxId: args.sandbox, overrides: overridesFrom(args.set), hostPath: args.path, hostAccess: args.ro ? 'read-only' : undefined,
           files: (args.files || []).map(f => ({ name: path.basename(f), data: fs.readFileSync(f) })),
         });
         if (!args.wait) return { session: run.s.id, sandbox: run.s.sandboxId };
@@ -151,8 +170,8 @@ class App {
       }
       case 'sessions': return sessions.list({ bot: args.bot, limit: args.limit || 25 }).map(s => ({ id: s.id, bot: s.bot, status: s.status, sandbox: s.sandboxId, turns: s.turns.length, title: s.title, updatedAt: s.updatedAt }));
       case 'session': return args.markdown ? harness.transcript(session(args.id)) : session(args.id);
-      case 'session-stop': return { stopped: harness.stop(args.id) };
-      case 'session-rm': await harness.remove(args.id, { sandbox: !!args.sandbox }); return { removed: args.id };
+      case 'session-stop': return { stopped: harness.stop(this.cli(), args.id) };
+      case 'session-rm': await harness.remove(this.cli(), args.id, { sandbox: !!args.sandbox }); return { removed: args.id };
       case 'models': await this.models.refresh(!!args.refresh); return this.models.list(args.engine);
       case 'settings': return settings.all(args.bot || this.bot().name).map(x => ({ ...x, help: SCHEMA[x.key].en }));
       case 'settings-set': return { key: args.key, value: settings.set(args.key, args.value, args.bot || 'global') };
