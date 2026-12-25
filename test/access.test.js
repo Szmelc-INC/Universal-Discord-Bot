@@ -560,3 +560,15 @@ test('panel: owner only, slash command and context menu', async () => {
   assert.match(JSON.stringify(await run({ commandName: 'access', options: { getUser: () => null } })), /access:find/);
   assert.deepEqual(panel.commands.map(x => [x.type || 1, x.default_member_permissions]), [[1, '0'], [2, '0']]);
 });
+
+test('deny * also takes away sensitive capabilities granted by name', () => {
+  const { decide, parse } = require('../src/access');
+  const env = { ownerId: '100000000000000001', bots: new Set(['agents']), now: 0 };
+  const user = '100000000000000002';
+  const at = rules => decide(parse({ rules }, env), env, { userId: user, bot: 'agents', guildId: '100000000000000003' }, 'models.claude').allow;
+  const grant = { effect: 'allow', cap: 'models.claude', who: `user:${user}` };
+  assert.equal(at([grant]), true);
+  assert.equal(at([grant, { effect: 'deny', cap: '*', who: '*' }]), false);
+  assert.equal(at([grant, { effect: 'deny', cap: '*', who: `user:${user}`, where: 'guild:100000000000000003' }]), false);
+  assert.equal(at([{ effect: 'allow', cap: '*', who: `user:${user}` }]), false);
+});

@@ -152,7 +152,8 @@ function decide(s, env, q, cap) {
 
   const near = s.rules.filter(r => (r.bot === '*' || r.bot === bot) && active(r, env.now)).map(r => ({ r, w: width(r.where, q) })).filter(x => x.w >= 0);
   const judge = c => {
-    const covers = r => r.cap === c || (r.cap === '*' && !CAPS[c].sensitive);
+    // Sensitive ones have to be granted by name; taking away needs no such care.
+    const covers = r => r.cap === c || (r.cap === '*' && (r.effect === 'deny' || !CAPS[c].sensitive));
     const rules = who => near.filter(({ r }) => r.who === who && covers(r)).sort((a, b) => b.w - a.w
       || (b.r.bot !== '*') - (a.r.bot !== '*') || (b.r.cap !== '*') - (a.r.cap !== '*') || (b.r.effect === 'deny') - (a.r.effect === 'deny'));
     const mine = rules(`user:${userId}`);
