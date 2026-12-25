@@ -20,7 +20,8 @@ Restart=on-failure
 RestartForceExitStatus=75
 RestartSec=3
 NoNewPrivileges=yes
-PrivateTmp=yes
+# No PrivateTmp/PrivateUsers/ProtectHome here: in a user unit they put the bot in
+# its own user namespace, where it can neither verify nor join a sandbox.
 
 [Install]
 WantedBy=default.target

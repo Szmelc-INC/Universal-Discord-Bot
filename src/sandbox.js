@@ -160,7 +160,10 @@ class SandboxManager {
         if (fs.readlinkSync(`/proc/${pid}/ns/net`) === hostNet) continue;
         if (!/ 0100007F:0C38 \S+ 0A /.test(fs.readFileSync(`/proc/${pid}/net/tcp`, 'utf8'))) continue; // :3128 LISTEN
         return Number(pid);
-      } catch { /* raced with exit */ }
+      } catch (e) {
+        if (e.code === 'EACCES' || e.code === 'EPERM') throw new Error('cannot inspect the sandbox namespace: the bot runs in its own user namespace (remove PrivateTmp/PrivateUsers from agentbot.service)');
+        // anything else: raced with exit
+      }
     }
     return null;
   }

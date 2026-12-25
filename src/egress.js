@@ -39,13 +39,18 @@ function matchesDomain(list, host) {
   return list.some(p => (p.startsWith('*.') ? host.endsWith(p.slice(1)) : host === p));
 }
 
-async function resolvePublic(host, lookup = dns.lookup) {
+// Syntax-only check: nothing is looked up yet.
+function cleanHost(host) {
   const h = host.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
   if (net.isIP(h)) {
     if (!isPublicIp(h)) throw new Error('private address');
-    return { host: h, ip: h };
-  }
-  if (!/^[a-z0-9._-]{1,253}$/.test(h) || isLocalName(h)) throw new Error('local or invalid host name');
+  } else if (!/^[a-z0-9._-]{1,253}$/.test(h) || isLocalName(h)) throw new Error('local or invalid host name');
+  return h;
+}
+
+async function resolvePublic(host, lookup = dns.lookup) {
+  const h = cleanHost(host);
+  if (net.isIP(h)) return { host: h, ip: h };
   const addrs = await lookup(h, { all: true });
   const ok = addrs.map(a => a.address).filter(isPublicIp);
   if (!ok.length) throw new Error('resolves to a private address');
@@ -56,9 +61,10 @@ async function resolvePublic(host, lookup = dns.lookup) {
 function createProxy({ decide, record = () => {}, lookup, connect = net.connect }) {
   async function admit(host, port) {
     if (!PORTS.has(port)) throw new Error(`port ${port} is not allowed`);
-    const r = await resolvePublic(host, lookup);
-    if (!(await decide(r.host, port))) throw new Error('denied by policy');
-    return r;
+    // Decide before resolving: a DNS query for a made-up name would already
+    // carry data out of the sandbox.
+    if (!(await decide(cleanHost(host), port))) throw new Error('denied by policy');
+    return resolvePublic(host, lookup);
   }
   const refuse = (host, port, e) => {
     record({ host, port, ok: false, why: e.message });
@@ -126,4 +132,4 @@ function listen(server, socketPath) {
   });
 }
 
-module.exports = { createProxy, listen, resolvePublic, isPublicIp, isLocalName, matchesDomain };
+module.exports = { createProxy, listen, cleanHost, resolvePublic, isPublicIp, isLocalName, matchesDomain };

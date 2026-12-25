@@ -27,12 +27,15 @@ test('egress: only public addresses, on 80 and 443', async () => {
 
   const sock = path.join(TMP, 'proxy.sock');
   const asked = [];
-  const srv = await egress.listen(egress.createProxy({ decide: async h => { asked.push(h); return false; }, lookup: to(['1.1.1.1']) }), sock);
+  let lookups = 0;
+  const srv = await egress.listen(egress.createProxy({ decide: async h => { asked.push(h); return h === 'rebind.example.com'; }, lookup: async h => { lookups++; return to(['192.168.1.1'])(h); } }), sock);
   const connect = target => new Promise(res => { const c = net.connect(sock, () => c.write(`CONNECT ${target} HTTP/1.1\r\n\r\n`)); let b = ''; c.on('data', d => { b += d; }); c.on('close', () => res(b)); });
   assert.match(await connect('example.com:443'), /^HTTP\/1\.1 403[\s\S]*denied by policy/);
+  assert.equal(lookups, 0, 'no DNS query for a denied name');
+  assert.match(await connect('rebind.example.com:443'), /private address/);
   assert.match(await connect('example.com:22'), /port 22/);
   assert.match(await connect('127.0.0.1:443'), /private address/);
-  assert.deepEqual(asked, ['example.com'], 'the owner is never asked about private or odd targets');
+  assert.deepEqual(asked, ['example.com', 'rebind.example.com'], 'the owner is never asked about private or odd targets');
   srv.close();
 });
 
