@@ -6,6 +6,7 @@
 #   bump-runsc           rewrite the pin (says so and changes nothing when it is current)
 #   bump-runsc --check   change nothing; exit 0 = current, 10 = a newer release exists (printed), else an error
 set -euo pipefail
+shopt -s inherit_errexit
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 setup=$here/setup.sh
@@ -37,7 +38,9 @@ releases() {
   done
 }
 year=$(date -u +%Y)
-mapfile -t newer < <({ releases "$year"; releases $((year - 1)); } | sort -t. -k1,1n -k2,2n -u |
+all=$(releases "$year"; releases $((year - 1))) # not in a pipe: a failed listing must stop us, never read as "current"
+[[ -n $all ]] || die "no releases listed for $year and $((year - 1))"
+mapfile -t newer < <(sort -t. -k1,1n -k2,2n -u <<<"$all" |
   awk -v cur="$current" -F. 'BEGIN { split(cur, c, ".") } $1 > c[1] || ($1 == c[1] && $2 > c[2])' | tac)
 
 # Newest first; a release without an x86_64 build or with an odd checksum file is skipped.
