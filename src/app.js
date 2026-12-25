@@ -189,6 +189,8 @@ class App {
       case 'sbx-net': if (args.mode && !SCHEMA.netMode.choices.includes(args.mode)) throw new Error('mode: off, ask or open'); return sandboxes.patch(args.id, { netMode: args.mode || null });
       case 'sbx-stop': await sandboxes.stop(args.id); return { stopped: args.id };
       case 'sbx-rm': await sandboxes.remove(args.id); return { removed: args.id };
+      case 'guest-exec': return sandboxes.guestExec(args, { signal: meta.signal });
+      case 'guest-status': return sandboxes.guestStatus();
       default: return this.bot(args.bot).handle(op, args, meta);
     }
   }

@@ -103,8 +103,12 @@ boxes.configure(id, profile)                             // before every run: pe
 boxes.meta(id)            // guest: { id, name, bot, owner, profile, createdAt, lastUsedAt, ... }
 boxes.list({ owner })     // owner = user id; without it all
 boxes.inside(id)          // { work, inbox } as seen by commands: guests /work and /inbox, host sandboxes their real paths
+boxes.addInbox(id, ...)   // guest: returns /inbox/<name>
+boxes.netMode(id)         // guest: 'off' | 'allowlist'
+boxes.exec(id, { command | argv, stdin, timeoutSec, signal })  // guest result also has reason: memory|disk|watchdog, note
+new Boxes({ ...options of SandboxManager, socketPath })        // guests live in <root>/_guests
 boxes.runner(id)          // argv prefix that runs a command in the box (for `wrapi agent --runner`); null for host sandboxes
-profile = { write: bool, net: bool, jobs: bool, memoryMb, cpuPct, tasksMax, diskMb, execTimeoutSec }
+profile = { write: bool, net: bool, jobs: bool, memoryMb, cpuPct, tasksMax, diskMb, execTimeoutSec, keepDays? }  // keepDays: 30
 ```
 
 Isolation, all of it required (a box that cannot get it does not start; there is no weaker fallback):
@@ -117,8 +121,24 @@ Isolation, all of it required (a box that cannot get it does not start; there is
 - limits from the profile, one slice `agentbot-guests.slice` with a ceiling for all guests together, disk use watched
   while a command runs.
 
-`bin/agentbot guest-exec <id> -- argv...` runs argv in the box through the control socket: stdin passed on, combined
-output, same exit code, killed when the caller goes away. It refuses `b…` ids.
+How it works, and what it does not do:
+- One container per command; nothing survives it but files in `/work`. While jobs run, commands join the jobs' container
+  (same loopback), each in its own pid namespace, so what a command started ends with it. Jobs end with the bot, after 6 h
+  at the latest, or when the permission is taken away.
+- gVisor runs with `directfs`: its kernel opens files of the box itself instead of asking a helper process, so code that
+  breaks out of that kernel could use the open directories of this box (`/work`, `/inbox`, the image), but still sits in an
+  own user, network, pid and mount namespace with an empty root, without our uid, under a seccomp filter.
+- Disk use is measured about once a second, so fast writers can overshoot before they are killed. No single file
+  can outgrow `diskMb`. Over the limit commands still run but cannot write, so that files can be deleted.
+- Disk bandwidth is not limited (the user session has no io controller). The CPU type and the number of cores are visible.
+- An allowed domain is allowed for everything it offers: `github.com` also takes uploads.
+
+`bin/agentbot guest-exec <id> -- argv...` (or the lighter `bin/guest-exec`) runs argv in the box through the control
+socket: binary stdin up to 32 MB, stdout = combined output (up to 8 MB) and nothing else, same exit code, killed when the
+caller goes away. Own errors: stderr and code 125; timeout: 124. It refuses `b…` ids.
+
+`guest/setup.sh` (`agentbot guest setup`) installs the pinned gVisor and builds the image; run it again after a change in
+`guest/`. `agentbot guest status` shows both, the use of the slice and all boxes.
 
 ## 5. Provenance: `src/provenance.js`
 
