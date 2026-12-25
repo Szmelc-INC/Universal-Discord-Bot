@@ -23,6 +23,8 @@ Agent sessions (the same ones you see on Discord)
 Sandboxes
   sbx ls | sbx new [name] [--path DIR [--ro]] | sbx path <id> | sbx shell <id> | sbx run <id> <command...> [--timeout SEC]
   sbx logs <id> <job> [-n N] | sbx net <id> [off|ask|open] | sbx stop <id> | sbx rm <id>
+  guest status | guest setup                      (boxes for other people: gVisor runtime, image, limits)
+  guest-exec <id> -- argv...                      (run in a guest box: stdin in, combined output out, same exit code)
 
 Messaging
   send <target> [text...] [--file PATH]... [--stdin] [--reply-to ID] [--ping]
@@ -169,6 +171,21 @@ const commands = {
       case 'rm': need(); return out(await call('sbx-rm', { id }, LONG), () => `removed ${id}`);
       default: return die('usage: sbx ls|new|path|shell|run|logs|net|stop|rm');
     }
+  },
+
+  async guest([sub]) {
+    if (sub === 'setup') {
+      const r = require('node:child_process').spawnSync(path.join(ROOT, 'guest', 'setup.sh'), { stdio: 'inherit' });
+      process.exitCode = r.status ?? 1;
+      return;
+    }
+    if (sub !== 'status') die('usage: guest status|setup');
+    out(await call('guest-status', {}, LONG), s => [
+      `runtime  gVisor ${s.runsc}, image ${s.image}: ${s.ready ? 'ready' : s.error}`,
+      `slice    ${s.slice.name}: memory ${size(s.slice.memory)} of ${size(s.slice.memoryMax)}, tasks ${s.slice.tasks} of ${s.slice.tasksMax}, CPU limit ${s.slice.cpuPct}%`,
+      ...s.boxes.map(b => `${b.id}  ${b.running ? 'running' : 'stopped'}  owner=${b.owner}  ${['write', 'net', 'jobs'].filter(k => b.profile[k]).join('+') || 'read-only'}  ${size(b.size)} of ${b.profile.diskMb}M  ${b.lastUsedAt.slice(0, 16).replace('T', ' ')}  ${b.name}${b.jobs.filter(j => j.active).map(j => `\n        job ${j.name}: ${j.command}`).join('')}`),
+      ...(s.boxes.length ? [] : ['(no guest boxes)']),
+    ].join('\n'));
   },
 
   async send(argv) {
@@ -368,6 +385,8 @@ const commands = {
 
 (async () => {
   const argv = process.argv.slice(2);
+  // Before any option of ours is looked for: the rest belongs to the command.
+  if (argv[0] === 'guest-exec') { process.argv.splice(2, 1); require('./guest-exec'); return; }
   const gi = argv.indexOf('--json');
   if (gi >= 0) { JSON_OUT = true; argv.splice(gi, 1); }
   const si = argv.indexOf('--socket');

@@ -50,7 +50,6 @@ const ID = /^g[2-9a-hjkmnp-z]{5}$/;
 
 const GUEST_DIR = path.join(paths.ROOT, 'guest');
 const CEILING_SLICE = 'agentbot-guests.slice';
-const ENTRY = ['/usr/local/bin/guest-entry'];
 const SETUP = 'run guest/setup.sh (agentbot guest setup)';
 
 function run(file, args, { timeout = 20000 } = {}) {
@@ -277,7 +276,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
 
   _unitArgs(id, what, parent, ...extra) {
     return ['--user', '--quiet', '--collect', '--expand-environment=no', `--unit=${unitOf(id, what)}`, `--description=agentbot guest box ${id}`, `--slice=${parent}`,
-      '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=3', '-p', 'OOMPolicy=continue', '-p', 'LimitCORE=0', '-p', 'LimitFSIZE=16G', ...extra];
+      '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=3', '-p', 'OOMPolicy=continue', '-p', 'LimitCORE=0', '-p', 'LimitFSIZE=16G', ...(parent === inner(id) ? ['-E', `CONTAINERS_CONF=${this.conf}`] : []), ...extra];
   }
 
   _runArgs(id, p, what, { stdin = false } = {}) {
@@ -320,7 +319,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
       const cmd = inJobs ? this._execArgs(id, what, args, hasStdin) : [...this._runArgs(id, p, what, { stdin: hasStdin }), ...args];
       const oom = this._oom(id);
       const r = await this._collect(id, l, [...this._unitArgs(id, what, inner(id), '-p', `RuntimeMaxSec=${limit + 10}`), '--pipe', '--wait', '--', ...cmd],
-        { what, inJobs, limit, stdin, stdinFd, signal, onOutput, maxOutput });
+        { what, inJobs, limit, stdin, stdinFd, signal, onOutput, maxOutput, raw });
       if ([125, 126, 127].includes(r.code) && /^Error: /m.test(r.output.toString())) { // podman's words: they name host paths
         this.log(`[guest] ${id}: ${r.output.toString().trim().slice(0, 500)}`);
         this.ready = null;
@@ -349,7 +348,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     await this._podman(['exec', nameOf(id, 'keep'), '/bin/bash', '-c', script, 'kill', what], { timeout: 10000 });
   }
 
-  _collect(id, l, args, { what, inJobs, limit, stdin, stdinFd, signal, onOutput, maxOutput }) {
+  _collect(id, l, args, { what, inJobs, limit, stdin, stdinFd, signal, onOutput, maxOutput, raw }) {
     return new Promise((resolve, reject) => {
       const t0 = Date.now();
       const child = spawn('/usr/bin/systemd-run', args, { stdio: [stdinFd ?? (stdin === undefined ? 'ignore' : 'pipe'), 'pipe', 'pipe'] });
@@ -391,7 +390,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
         // Killed from outside (also by the watchdog or for memory): podman had no chance to clean up.
         if (!inJobs && (killing || code > 127)) await this._podman(['rm', '-f', '-i', '-t', '0', nameOf(id, what)]);
         await new Promise(r => setImmediate(r)); // let the watchdog's last word arrive
-        const parts = dropped ? [...head, Buffer.from(`\n[... ${dropped} bytes dropped ...]\n`), ...tail] : [...head, ...tail];
+        const parts = dropped && !raw ? [...head, Buffer.from(`\n[... ${dropped} bytes dropped ...]\n`), ...tail] : [...head, ...tail];
         resolve({ code: code ?? 137, output: Buffer.concat(parts), truncated: dropped > 0, ms: Date.now() - t0, ...state });
       });
     });
@@ -508,7 +507,7 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
     const since = this.meta(id).jobs[name]?.startedAt;
     if (!since) throw new Error(`no job ${name}`);
     const r = await run('/usr/bin/journalctl', ['--user', '-u', unitOf(id, `j${name}`), '-n', String(Math.min(Math.max(lines, 1), 500)), '-o', 'cat', '--no-pager', '_TRANSPORT=stdout', '--since', `@${Math.floor(Date.parse(since) / 1000)}`]);
-    return r.stdout.trimEnd();
+    return r.stdout.split('\n').filter(x => !x.includes(this.root) && !x.includes(os.homedir())).join('\n').trimEnd(); // podman's own errors name host paths
   }
 
   async stopJob(id, name) {
@@ -677,4 +676,4 @@ exec '${path.join(this.runsc, 'runsc')}' --ignore-cgroups --network=none --host-
 // These only go through _fs(), so they are as safe here as there.
 for (const m of ['stat', 'readFile', 'listDir', 'tree']) GuestBoxes.prototype[m] = SandboxManager.prototype[m];
 
-module.exports = { GuestBoxes, CEILING, ENTRY, ID };
+module.exports = { GuestBoxes, CEILING, ID };

@@ -1,0 +1,61 @@
+#!/usr/bin/env node
+'use strict';
+// guest-exec [--socket PATH] <id> -- argv...
+// Runs argv in a guest box through the running bot: stdin passed on (up to 32 MB),
+// stdout = the combined output of the command and nothing else, same exit code.
+// Our own errors go to stderr with code 125, a command that ran too long gives 124.
+// Separate from the agentbot CLI because it starts for every single command.
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const paths = require('../src/paths');
+const ipc = require('../src/ipc');
+
+const MAX_STDIN = 32 * 1024 ** 2;
+
+const warn = msg => process.stderr.write(`guest-exec: ${msg}\n`);
+
+// stdin travels as a private file next to the socket (a request line is limited
+// to 1 MB); the bot unlinks it when it opens it.
+function spool(socket) {
+  const st = fs.fstatSync(0);
+  if (st.isCharacterDevice()) return null; // terminal or /dev/null
+  const dir = path.join(path.dirname(socket), 'stdin');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, crypto.randomBytes(16).toString('hex'));
+  const out = fs.openSync(file, 'wx', 0o600);
+  const buf = Buffer.allocUnsafe(1 << 16);
+  let size = 0;
+  try {
+    for (;;) {
+      let n;
+      try { n = fs.readSync(0, buf); }
+      catch (e) { if (e.code === 'EAGAIN') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); continue; } if (e.code === 'EOF') break; throw e; }
+      if (!n) break;
+      size += n;
+      if (size > MAX_STDIN) throw new Error('more than 32 MB on stdin');
+      fs.writeSync(out, buf, 0, n);
+    }
+  } catch (e) { fs.unlinkSync(file); throw e; }
+  finally { fs.closeSync(out); }
+  return { file, size };
+}
+
+(async () => {
+  let argv = process.argv.slice(2);
+  let socket = paths.socketPath();
+  if (argv[0] === '--socket') { socket = argv[1]; argv = argv.slice(2); }
+  const [id, sep, ...cmd] = argv;
+  if (!id || sep !== '--' || !cmd.length) throw new Error('usage: guest-exec [--socket PATH] <id> -- argv...');
+  if (!/^g[a-z0-9]{5}$/.test(id)) throw new Error(`${id} is not a guest box`);
+  const stdin = spool(socket);
+  let r;
+  try { r = await ipc.request(socket, 'guest-exec', { id, argv: cmd, stdin: stdin?.size ? path.basename(stdin.file) : null }, { timeoutMs: 0 }); }
+  finally { if (stdin) fs.rmSync(stdin.file, { force: true }); }
+  process.stdout.on('error', () => {});
+  process.stdout.write(Buffer.from(r.output, 'base64'));
+  if (r.reason) warn(`killed: ${r.reason === 'memory' ? 'out of memory' : r.reason === 'disk' ? 'disk limit exceeded' : r.reason}`);
+  if (r.truncated) warn('the output was too long, the middle is missing');
+  if (r.timedOut) warn('timed out');
+  process.exitCode = r.timedOut ? 124 : r.code || (r.reason ? 137 : 0);
+})().catch(e => { warn(e.message); process.exitCode = 125; });
