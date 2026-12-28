@@ -462,6 +462,7 @@ exec /usr/bin/env -i PATH=/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/run XDG_DATA_HOME=
     const code = ['bin/guest-exec', 'src/ipc.js', 'src/paths.js'].flatMap(f => ro(path.join(paths.ROOT, f)));
     return ['/usr/bin/bwrap', '--unshare-all', '--share-net', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv', // the net for WRAPI on 127.0.0.1
       '--setenv', 'PATH', '/usr/bin', '--setenv', 'HOME', '/tmp/home', '--setenv', 'LANG', 'C.UTF-8',
+      '--setenv', 'WRAPI_NO_LOCAL', '1', // what a site declines a stranger never goes to the uncensored local model
       '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64', '--ro-bind-try', '/etc/ld.so.cache', '/etc/ld.so.cache',
       '--proc', '/proc', '--dev', '/dev', '--size', String(64 * MB), '--tmpfs', '/tmp', '--dir', '/tmp/home', ...(argv[0].startsWith('/usr/') ? [] : ro(fs.realpathSync(argv[0]))), ...code,
       this.meta(id).profile.write ? '--bind' : '--ro-bind', this.work(id), this.work(id), ...ro(this.inbox(id)), '--bind', this._execDir(id), this._execDir(id), '--chdir', '/tmp', '--',
